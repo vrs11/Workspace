@@ -2,6 +2,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import DocumentPreview from "../../src/features/editor/DocumentPreview";
 import { useApp } from "../../src/shared/state/store";
+import { createPreviewRenderer } from "../../src/features/editor/previewRenderer";
 const fake = vi.hoisted(() => ({
   workers: [] as {
     onmessage: ((event: { data: object }) => void) | null;
@@ -67,10 +68,59 @@ afterEach(() => {
 function respond(version: number, html: string) {
   act(() => fake.workers.at(-1)!.onmessage?.({ data: { version, html } }));
 }
+it("round-trips applied versions for incremental updates and resynchronizes after stale worker output", async () => {
+  const engine = createPreviewRenderer();
+  const view = render(<DocumentPreview entry="e" format="markdown" />);
+  const reply = () => engine(fake.workers[0].postMessage.mock.lastCall![0]);
+  act(() => fake.workers[0].onmessage?.({ data: reply() }));
+  const root = view.container.querySelector(
+    ".document-preview-content",
+  )!.shadowRoot!;
+  const heading = root.querySelector("h1");
+  act(() => {
+    fake.model.getVersionId.mockReturnValue(2);
+    fake.model.getValue.mockReturnValue("# unsaved\n\nSecond");
+    fake.change();
+  });
+  await waitFor(() =>
+    expect(fake.workers[0].postMessage).toHaveBeenCalledTimes(2),
+  );
+  expect(fake.workers[0].postMessage.mock.lastCall![0].baseVersion).toBe(1);
+  const stale = reply();
+  act(() => {
+    fake.model.getVersionId.mockReturnValue(3);
+    fake.model.getValue.mockReturnValue("# unsaved\n\nCurrent");
+    fake.change();
+    fake.workers[0].onmessage?.({ data: stale });
+  });
+  expect(root.textContent).not.toContain("Second");
+  await waitFor(() =>
+    expect(fake.workers[0].postMessage).toHaveBeenCalledTimes(3),
+  );
+  expect(fake.workers[0].postMessage.mock.lastCall![0].baseVersion).toBe(1);
+  const fresh = reply();
+  expect(fresh.patch?.baseVersion).toBeNull();
+  act(() => fake.workers[0].onmessage?.({ data: fresh }));
+  expect(root.textContent).toContain("Current");
+  expect(root.querySelector("h1")).not.toBe(heading); // complete resynchronization
+  const currentHeading = root.querySelector("h1");
+  act(() => {
+    fake.model.getVersionId.mockReturnValue(4);
+    fake.model.getValue.mockReturnValue("# unsaved\n\nLatest");
+    fake.change();
+  });
+  await waitFor(() =>
+    expect(fake.workers[0].postMessage).toHaveBeenCalledTimes(4),
+  );
+  act(() => fake.workers[0].onmessage?.({ data: reply() }));
+  expect(root.querySelector("h1")).toBe(currentHeading);
+  expect(root.textContent).toContain("Latest");
+});
 it("renders current unsaved text through a lazy worker and rejects obsolete versions", async () => {
   const view = render(<DocumentPreview entry="e" format="markdown" />);
   expect(fake.workers[0].postMessage).toHaveBeenCalledWith({
     version: 1,
+    baseVersion: null,
     text: "# unsaved",
     format: "markdown",
   });
@@ -150,4 +200,104 @@ it("routes explicit links through scoped native resolution and retains parse err
   );
   expect(screen.getByRole("status")).toHaveTextContent("Unclosed quoted field");
   expect(fake.rpc).not.toHaveBeenCalled();
+});
+
+it("keeps resolved local images and their leases across edits and releases removed sources", async () => {
+  fake.call.mockResolvedValue({ media: { token: "image" } });
+  const view = render(<DocumentPreview entry="e" format="markdown" />);
+  respond(1, '<p>Before</p><img src="photo.png">');
+  const root = view.container.querySelector(
+    ".document-preview-content",
+  )!.shadowRoot!;
+  await waitFor(() =>
+    expect(root.querySelector("img")?.getAttribute("src")).toContain("/image"),
+  );
+  const image = root.querySelector("img");
+  act(() => {
+    fake.model.getVersionId.mockReturnValue(2);
+    fake.change();
+  });
+  await waitFor(() =>
+    expect(fake.workers[0].postMessage).toHaveBeenCalledTimes(2),
+  );
+  respond(2, '<p>After</p><img src="photo.png">');
+  await act(async () => {});
+  expect(root.querySelector("img")).toBe(image);
+  expect(fake.call).toHaveBeenCalledOnce();
+  expect(fake.rpc).not.toHaveBeenCalled();
+  act(() => {
+    fake.model.getVersionId.mockReturnValue(3);
+    fake.change();
+  });
+  await waitFor(() =>
+    expect(fake.workers[0].postMessage).toHaveBeenCalledTimes(3),
+  );
+  respond(3, "<p>Image removed</p>");
+  expect(fake.rpc).toHaveBeenCalledWith({
+    type: "closeMedia",
+    scope: "p",
+    token: "image",
+  });
+});
+
+it("refreshes cached images after a workspace disk refresh", async () => {
+  fake.call
+    .mockResolvedValueOnce({ media: { token: "before" } })
+    .mockResolvedValueOnce({ media: { token: "after" } });
+  const view = render(<DocumentPreview entry="e" format="markdown" />);
+  respond(1, '<img src="photo.png">');
+  const root = view.container.querySelector(
+    ".document-preview-content",
+  )!.shadowRoot!;
+  await waitFor(() =>
+    expect(root.querySelector("img")?.getAttribute("src")).toContain("/before"),
+  );
+  act(() => window.dispatchEvent(new Event("workspace-refresh")));
+  await waitFor(() =>
+    expect(root.querySelector("img")?.getAttribute("src")).toContain("/after"),
+  );
+  expect(fake.call).toHaveBeenCalledTimes(2);
+  expect(fake.rpc).toHaveBeenCalledWith({
+    type: "closeMedia",
+    scope: "p",
+    token: "before",
+  });
+});
+
+it("releases an obsolete image reply without evicting the replacement request", async () => {
+  let oldReply!: (value: object) => void, newReply!: (value: object) => void;
+  fake.call
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          oldReply = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          newReply = resolve;
+        }),
+    );
+  const view = render(<DocumentPreview entry="e" format="markdown" />);
+  respond(1, '<img src="photo.png">');
+  act(() => window.dispatchEvent(new Event("workspace-refresh")));
+  await act(async () => oldReply({ media: { token: "obsolete" } }));
+  expect(fake.rpc).toHaveBeenCalledWith({
+    type: "closeMedia",
+    scope: "p",
+    token: "obsolete",
+  });
+  await act(async () => newReply({ media: { token: "current" } }));
+  const image = view.container
+    .querySelector(".document-preview-content")!
+    .shadowRoot!.querySelector("img");
+  expect(image?.getAttribute("src")).toContain("/current");
+  expect(fake.call).toHaveBeenCalledTimes(2);
+  view.unmount();
+  expect(fake.rpc).toHaveBeenCalledWith({
+    type: "closeMedia",
+    scope: "p",
+    token: "current",
+  });
 });

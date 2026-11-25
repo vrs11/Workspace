@@ -525,6 +525,7 @@ function GitPanel({
                     className="git-change-row"
                     data-git-kind={row.kind}
                     data-git-entry={row.change.entry}
+                    data-search-query={row.change.path}
                     title={row.change.path}
                   >
                     <span className="change-code">
@@ -672,6 +673,7 @@ function GitPanel({
             render={(item) => (
               <div
                 className="git-history-row"
+                data-search-query={listKind === "branches" ? item.id : item.label}
                 title={[item.label, item.detail.trim(), item.id]
                   .filter(Boolean)
                   .join("\n")}

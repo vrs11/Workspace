@@ -27,8 +27,9 @@ pub struct Workspace {
     pub refreshes: HashMap<String, crate::documents::RefreshSnapshot>,
     pub activity: Arc<AtomicU8>,
     pub search_generation: Arc<AtomicU32>,
+    pub(crate) jobs: Arc<crate::workspace_jobs::Jobs>,
     pub repository: Option<PathBuf>,
-    pub diffs: HashMap<String, crate::git::DiffSnapshot>,
+    pub diffs: HashMap<String, Arc<crate::git::DiffSnapshot>>,
     pub replacements: HashMap<String, crate::search::Replacement>,
     pub(crate) delete_reviews: crate::files::DeleteReviews,
 }
@@ -77,7 +78,10 @@ impl Workspace {
                 "Project identity changed while opening; reopen the folder",
             ));
         }
-        Ok(Self {
+        Ok(Self::empty(project, dir))
+    }
+    fn empty(project: Project, dir: Dir) -> Self {
+        Self {
             project,
             project_state: None,
             dir,
@@ -88,11 +92,28 @@ impl Workspace {
             refreshes: HashMap::new(),
             activity: Arc::new(AtomicU8::new(0)),
             search_generation: Arc::new(AtomicU32::new(0)),
+            jobs: Default::default(),
             repository: None,
             diffs: HashMap::new(),
             replacements: HashMap::new(),
             delete_reviews: Default::default(),
-        })
+        }
+    }
+    // Only scoped filesystem authority is copied. Live documents, recovery,
+    // media and review caches remain owned by the window's Workspace.
+    pub(crate) fn task(&self) -> Result<Self> {
+        let mut task = Self::empty(self.project.clone(), self.dir.try_clone()?);
+        task.repository = self.repository.clone();
+        task.jobs = self.jobs.clone();
+        task.search_generation = self.search_generation.clone();
+        Ok(task)
+    }
+    pub(crate) fn operations_busy(&self) -> bool {
+        self.activity.load(std::sync::atomic::Ordering::SeqCst) != 0
+            || self
+                .jobs
+                .git_active
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
     pub fn relocated(path: &Path, previous: &Project) -> Result<Self> {
         let mut next = Self::open(path, &[])?;
@@ -270,6 +291,8 @@ pub fn default_settings() -> Settings {
         font_size: 14,
         editor_soft_wrap: false,
         editor_line_numbers: true,
+        quick_open_regex: false,
+        quick_open_ignored: false,
         recent: vec![],
         shell: None,
         shell_args: vec![],

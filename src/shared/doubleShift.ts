@@ -10,7 +10,7 @@ export function doubleShiftGesture() {
     reset,
     accept(event: KeyboardEvent): boolean {
       if (
-        event.key !== "Shift" ||
+        !(event.key === "Shift" || /^Shift(Left|Right)$/.test(event.code)) ||
         event.ctrlKey ||
         event.metaKey ||
         event.altKey ||

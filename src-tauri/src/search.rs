@@ -21,6 +21,38 @@ pub fn search(
     cancel: Arc<AtomicU32>,
     bus: Option<Arc<crate::EventBus>>,
 ) -> Result<Response> {
+    let scope = w.project.id.clone();
+    search_with_progress(
+        w,
+        query,
+        names,
+        ignored,
+        regex,
+        generation,
+        cancel,
+        |_, matches| {
+            if let Some(bus) = &bus {
+                bus.emit(crate::dto::StreamEvent::SearchBatch {
+                    scope: scope.clone(),
+                    generation,
+                    matches: matches.to_vec(),
+                });
+            }
+            Ok(())
+        },
+    )
+}
+
+pub(crate) fn search_with_progress(
+    w: &mut Workspace,
+    query: &str,
+    names: bool,
+    ignored: bool,
+    regex: bool,
+    generation: u32,
+    cancel: Arc<AtomicU32>,
+    mut publish: impl FnMut(&Workspace, &[SearchMatch]) -> Result<()>,
+) -> Result<Response> {
     if query.is_empty() || query.len() > 1000 {
         return Err(AppError::new("input", "Search requires 1–1000 bytes"));
     }
@@ -59,14 +91,11 @@ pub fn search(
         })
         .build();
     for entry in walker {
+        if cancel.load(Ordering::SeqCst) != generation {
+            return Err(AppError::new("cancelled", "Search cancelled"));
+        }
         if results.len() >= delivered + 50 {
-            if let Some(bus) = &bus {
-                bus.emit(crate::dto::StreamEvent::SearchBatch {
-                    scope: w.project.id.clone(),
-                    generation,
-                    matches: results[delivered..].to_vec(),
-                });
-            }
+            publish(w, &results[delivered..])?;
             delivered = results.len();
         }
         if cancel.load(Ordering::SeqCst) != generation {
@@ -146,6 +175,12 @@ pub fn search(
                 });
             }
         }
+    }
+    if cancel.load(Ordering::SeqCst) != generation {
+        return Err(AppError::new("cancelled", "Search cancelled"));
+    }
+    if delivered < results.len() {
+        publish(w, &results[delivered..])?;
     }
     Ok(Response::Search {
         matches: results,

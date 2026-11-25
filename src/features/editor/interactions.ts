@@ -1,3 +1,4 @@
+import type { MonacoApi } from "./monaco";
 import { bindingsFor } from "../../shared/keymap";
 import { actionBindings } from "./keymap";
 import type * as Monaco from "monaco-editor";
@@ -39,7 +40,7 @@ export function editorLayoutService(focus: () => void) {
 
 export function installEditorInteractions(
   editor: Monaco.editor.IStandaloneCodeEditor,
-  monaco: typeof Monaco,
+  monaco: MonacoApi,
 ) {
   const container = editor.getContainerDomNode();
   const disposables: Monaco.IDisposable[] = [];

@@ -6,25 +6,33 @@ import { useApp, perform, notice } from "../../shared/state/store";
 import { VirtualList } from "../../shared/components/VirtualList";
 import { loadDocument, models, reconcileDocuments } from "../editor/models";
 import { ask } from "../../shared/components/Dialog";
+import { setQuickOpenPreference, useQuickOpenPreferences } from "./preferences";
+import { installQuickOpenKeyboard } from "./keyboard";
 let sequence = 1;
 const nextGeneration = () => ++sequence;
 export default function SearchPanel({
   names = false,
   onOpened,
+  onClose,
   initialQuery = "",
 }: {
   names?: boolean;
   onOpened?: () => void;
+  onClose?: () => void;
   initialQuery?: string;
 }) {
   const project = useApp((s) => s.project);
   const [query, setQuery] = useState(initialQuery);
   const [activeResult, setActiveResult] = useState(0);
+  const panel = useRef<HTMLElement>(null);
   const listId = useId();
   const debounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const opening = useRef(0);
-  const [ignored, setIgnored] = useState(false);
-  const [regex, setRegex] = useState(false);
+  const preferences = useQuickOpenPreferences();
+  const [contentIgnored, setIgnored] = useState(false);
+  const [contentRegex, setRegex] = useState(false);
+  const ignored = names ? preferences.ignored : contentIgnored;
+  const regex = names ? preferences.regex : contentRegex;
   const [error, setError] = useState("");
   const [results, setResults] = useState<SearchMatch[]>([]);
   const [searching, setSearching] = useState(false);
@@ -156,16 +164,43 @@ export default function SearchPanel({
       }
       onOpened?.();
     });
+  const keyboard = useRef({ results, activeResult, openResult, onClose });
+  keyboard.current = { results, activeResult, openResult, onClose };
+  useEffect(() => {
+    if (!names || !panel.current) return;
+    return installQuickOpenKeyboard(panel.current, () => ({
+      move: (direction) => {
+        const current = keyboard.current;
+        const next = Math.max(
+          0,
+          Math.min(
+            current.results.length - 1,
+            current.activeResult + direction,
+          ),
+        );
+        current.activeResult = next;
+        setActiveResult(next);
+      },
+      open: () => {
+        const current = keyboard.current;
+        const selected = current.results[current.activeResult];
+        if (selected) current.openResult(selected);
+      },
+      close: keyboard.current.onClose,
+    }));
+  }, [names]);
   return (
-    <section className={`search-panel${names ? " quick-files" : ""}`}>
+    <section
+      ref={panel}
+      className={`search-panel${names ? " quick-files" : ""}`}
+    >
       <form
         className="toolbar"
         onSubmit={(e) => {
           e.preventDefault();
-          if (searching) return;
           const result = results[activeResult];
           if (names && result) openResult(result);
-          else runSearch();
+          else if (!searching) runSearch();
         }}
       >
         <label>
@@ -184,35 +219,6 @@ export default function SearchPanel({
               names && results.length ? `${listId}-${activeResult}` : undefined
             }
             value={query}
-            onKeyDown={(event) => {
-              if (
-                !names ||
-                event.nativeEvent.isComposing ||
-                event.keyCode === 229 ||
-                event.key === "Process" ||
-                event.ctrlKey ||
-                event.metaKey ||
-                event.altKey ||
-                !results.length
-              )
-                return;
-              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                event.preventDefault();
-                setActiveResult((index) =>
-                  Math.max(
-                    0,
-                    Math.min(
-                      results.length - 1,
-                      index + (event.key === "ArrowDown" ? 1 : -1),
-                    ),
-                  ),
-                );
-              } else if (event.key === "Enter") {
-                event.preventDefault();
-                if (!event.repeat && !searching)
-                  openResult(results[activeResult]);
-              }
-            }}
             onChange={(e) => {
               setQuery(e.target.value);
               invalidate();
@@ -232,7 +238,10 @@ export default function SearchPanel({
             aria-label="Use regular expression"
             checked={regex}
             onChange={(e) => {
-              setRegex(e.target.checked);
+              const value = e.target.checked;
+              if (names)
+                void perform(() => setQuickOpenPreference("regex", value));
+              else setRegex(value);
               invalidate();
             }}
           />
@@ -243,7 +252,10 @@ export default function SearchPanel({
             type="checkbox"
             checked={ignored}
             onChange={(e) => {
-              setIgnored(e.target.checked);
+              const value = e.target.checked;
+              if (names)
+                void perform(() => setQuickOpenPreference("ignored", value));
+              else setIgnored(value);
               invalidate();
             }}
           />

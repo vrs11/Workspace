@@ -1,6 +1,6 @@
-import type * as Monaco from "monaco-editor";
+import type { MonacoApi } from "./monaco";
 
-export function registerLanguages(monaco: typeof Monaco) {
+export function registerLanguages(monaco: MonacoApi) {
   // Monaco bundles the common web, systems, JVM, scripting and config grammars.
   // TOML needs its own grammar: treating it as INI loses arrays/types/strings.
   monaco.languages.register({
@@ -43,7 +43,7 @@ export function registerLanguages(monaco: typeof Monaco) {
   monaco.typescript.javascriptDefaults.setCompilerOptions(options);
 }
 
-export function languageFor(monaco: typeof Monaco, path: string, content = "") {
+export function languageFor(monaco: MonacoApi, path: string, content = "") {
   const name = path.split(/[\\/]/).at(-1) ?? path;
   const lower = name.toLowerCase();
   const languages = monaco.languages.getLanguages();

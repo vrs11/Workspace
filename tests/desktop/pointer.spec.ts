@@ -1,14 +1,11 @@
+import { editorModulePath } from "./editorModule";
 import { $, browser, expect } from "@wdio/globals";
 import { installCaptureBridge } from "./pointerCapture";
 import { terminalAction } from "./terminalActions";
-import { readdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import type * as Monaco from "monaco-editor";
 type ProbeWindow = Window & { pointerMonaco: typeof Monaco };
-const modulePath = () =>
-  "/assets/" +
-  readdirSync("dist-desktop-test/assets").find((name) =>
-    /^monaco-[\w-]+\.js$/.test(name),
-  )!;
+const modulePath = () => editorModulePath();
 async function move(selector: string) {
   return browser.execute((selector) => {
     const node = document.querySelector<HTMLElement>(selector)!;
@@ -53,7 +50,13 @@ describe("native pointer hit testing, cursor restoration and focus isolation", (
     await $('[role="dialog"] button.primary').waitForDisplayed();
     await $('[role="dialog"] button.primary').click();
     await $('.tree-label[title="hello.ts"]').waitForDisplayed();
-    await $('.tree-label[title="hello.ts"]').doubleClick();
+    await browser.execute(() =>
+      document
+        .querySelector('.tree-label[title="hello.ts"]')!
+        .dispatchEvent(
+          new MouseEvent("dblclick", { bubbles: true, detail: 2 }),
+        ),
+    );
     await $(".monaco-editor textarea.inputarea").waitForExist();
     await browser.execute(async (path) => {
       (window as unknown as ProbeWindow).pointerMonaco = (
@@ -284,6 +287,177 @@ describe("native pointer hit testing, cursor restoration and focus isolation", (
       ) + "\n",
     );
   });
+  it("stops editor selection and auto-scroll after cross-pane releases and cancellation", async () => {
+    const endings = [
+      "blur",
+      "pointercancel",
+      "lostpointercapture",
+      "hidden",
+      "outside-up",
+      "buttons=0",
+    ];
+    const original = await browser.execute(() => {
+      const editor = (
+        window as unknown as ProbeWindow
+      ).pointerMonaco.editor.getEditors()[0];
+      const value = editor.getValue();
+      editor.setValue("export const greeting = 'hello';\n".repeat(200));
+      return value;
+    });
+    try {
+      for (const ending of endings) {
+        const start = await browser.execute(() => {
+          const editor = (
+            window as unknown as ProbeWindow
+          ).pointerMonaco.editor.getEditors()[0];
+          editor.setScrollTop(0);
+          editor.setSelection({
+            startLineNumber: 1,
+            startColumn: 1,
+            endLineNumber: 1,
+            endColumn: 1,
+          });
+          editor.render(true);
+          const r = editor.getDomNode()!.getBoundingClientRect();
+          const a = editor.getScrolledVisiblePosition({
+            lineNumber: 1,
+            column: 1,
+          })!;
+          return {
+            x: Math.round(r.left + a.left + 1),
+            y: Math.round(r.top + a.top + a.height / 2),
+            bottom: Math.round(r.bottom + 80),
+          };
+        });
+        await browser
+          .action("pointer")
+          .move({ x: start.x, y: start.y })
+          .down({ button: 0 })
+          .move({ x: start.x + 80, y: start.bottom, duration: 60 })
+          .perform(true);
+        await browser.pause(150);
+        await browser.execute((ending) => {
+          const other = document.querySelector('[data-dock-panel="explorer"]')!;
+          const init = {
+            bubbles: true,
+            pointerId: 1,
+            pointerType: "mouse",
+            isPrimary: true,
+            buttons: 0,
+          };
+          if (ending === "blur") window.dispatchEvent(new Event("blur"));
+          else if (ending === "hidden") {
+            Object.defineProperty(document, "hidden", {
+              configurable: true,
+              value: true,
+            });
+            try {
+              document.dispatchEvent(new Event("visibilitychange"));
+            } finally {
+              Reflect.deleteProperty(document, "hidden");
+            }
+          } else if (ending === "outside-up") {
+            const stop = (event: Event) => event.stopPropagation();
+            other.addEventListener("pointerup", stop, { once: true });
+            other.dispatchEvent(new PointerEvent("pointerup", init));
+          } else
+            (ending === "lostpointercapture"
+              ? document.querySelector(".monaco-editor .view-lines")!
+              : other
+            ).dispatchEvent(
+              new PointerEvent(
+                ending === "buttons=0" ? "pointermove" : ending,
+                init,
+              ),
+            );
+        }, ending);
+        const settled = await browser.execute(() => {
+          const editor = (
+            window as unknown as ProbeWindow
+          ).pointerMonaco.editor.getEditors()[0];
+          return {
+            selection: editor.getSelections(),
+            scroll: editor.getScrollTop(),
+          };
+        });
+        await browser.execute(() => {
+          const lines = document.querySelector(".monaco-editor .view-lines")!;
+          lines.dispatchEvent(
+            new PointerEvent("pointermove", {
+              bubbles: true,
+              pointerId: 1,
+              pointerType: "mouse",
+              isPrimary: true,
+              buttons: 1,
+              clientX: 5,
+              clientY: 5,
+            }),
+          );
+        });
+        await browser.pause(200);
+        expect(
+          await browser.execute(() => {
+            const editor = (
+              window as unknown as ProbeWindow
+            ).pointerMonaco.editor.getEditors()[0];
+            return {
+              selection: editor.getSelections(),
+              scroll: editor.getScrollTop(),
+            };
+          }),
+        ).toEqual(settled);
+        await browser.releaseActions();
+      }
+      // Cancelling a drag of selected code must not move that code in the model.
+      const drag = await browser.execute(() => {
+        const editor = (
+          window as unknown as ProbeWindow
+        ).pointerMonaco.editor.getEditors()[0];
+        editor.setScrollTop(0);
+        editor.setSelection({
+          startLineNumber: 1,
+          startColumn: 1,
+          endLineNumber: 1,
+          endColumn: 7,
+        });
+        editor.render(true);
+        const r = editor.getDomNode()!.getBoundingClientRect();
+        const p = editor.getScrolledVisiblePosition({
+          lineNumber: 1,
+          column: 3,
+        })!;
+        return {
+          value: editor.getValue(),
+          x: Math.round(r.left + p.left + 1),
+          y: Math.round(r.top + p.top + p.height / 2),
+        };
+      });
+      await browser
+        .action("pointer")
+        .move({ x: drag.x, y: drag.y })
+        .down({ button: 0 })
+        .move({ x: drag.x + 120, y: drag.y, duration: 60 })
+        .perform(true);
+      await browser.execute(() => window.dispatchEvent(new Event("blur")));
+      await browser.releaseActions();
+      expect(
+        await browser.execute(() =>
+          (window as unknown as ProbeWindow).pointerMonaco.editor
+            .getEditors()[0]
+            .getValue(),
+        ),
+      ).toBe(drag.value);
+    } finally {
+      await browser.releaseActions();
+      await browser.execute((value) => {
+        const editor = (
+          window as unknown as ProbeWindow
+        ).pointerMonaco.editor.getEditors()[0];
+        editor.setValue(value);
+        editor.setScrollTop(0);
+      }, original);
+    }
+  });
   it("keeps terminal split resizing local and responsive without leaving resize cursors behind", async () => {
     await $('button[aria-label="New terminal"]').click();
     await $(".terminal-view .xterm-helper-textarea").waitForExist();
@@ -321,5 +495,224 @@ describe("native pointer hit testing, cursor restoration and focus isolation", (
         window as unknown as { disposePointerCaptureBridge: () => void }
       ).disposePointerCaptureBridge(),
     );
+  });
+  it("stops terminal selection and scrolling after release outside the pane or app", async () => {
+    const quote = (value: string) =>
+      process.platform === "win32"
+        ? `"${value.replaceAll('"', '""')}"`
+        : "'" + value.replaceAll("'", "'\\''") + "'";
+    const command = `${quote(process.env.AW_DESKTOP_NODE!)} -e ${quote('process.stdout.write(Array.from({length:160},(_,i)=>"POINTER_ROW_"+i+" abcdefghijklmnopqrstuvwxyz\\r\\n").join(""))')}\n`;
+    await browser.execute((text) => {
+      const input = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-view.active-pane .xterm-helper-textarea",
+      )!;
+      input.focus();
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      input.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: data,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }, command);
+    await browser.waitUntil(() =>
+      browser.execute(() => {
+        const screen = document.querySelector(
+          ".terminal-view.active-pane .xterm-screen",
+        )!;
+        const slider = document.querySelector(
+          ".terminal-view.active-pane .scrollbar.vertical .slider",
+        )!;
+        return (
+          slider.getBoundingClientRect().height <
+          screen.getBoundingClientRect().height / 2
+        );
+      }),
+    );
+    const query = async () => {
+      await browser.execute(() => {
+        const input = document.querySelector<HTMLTextAreaElement>(
+          ".terminal-view.active-pane .xterm-helper-textarea",
+        )!;
+        input.focus();
+        for (let i = 0; i < 2; i++)
+          for (const type of ["keydown", "keyup"])
+            input.dispatchEvent(
+              new KeyboardEvent(type, {
+                key: "Shift",
+                code: "ShiftLeft",
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+      });
+      await $(".palette [role=combobox]").waitForDisplayed();
+      const value = await $(".palette [role=combobox]").getValue();
+      await browser.execute(() =>
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      await browser.waitUntil(async () => !(await $(".palette").isExisting()));
+      return value;
+    };
+    for (const ending of [
+      "blur",
+      "pointercancel",
+      "lostpointercapture",
+      "outside-up",
+      "buttons=0",
+    ]) {
+      const point = await browser.execute(() => {
+        const screen = document.querySelector(
+          ".terminal-view.active-pane .xterm-screen",
+        )!;
+        const r = screen.getBoundingClientRect();
+        const init = {
+          bubbles: true,
+          cancelable: true,
+          clientX: r.left + 2,
+          clientY: r.top + 7,
+          button: 0,
+          buttons: 1,
+        };
+        screen.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            ...init,
+            pointerId: 7,
+            pointerType: "mouse",
+            isPrimary: true,
+          }),
+        );
+        screen.dispatchEvent(
+          new MouseEvent("mousedown", { ...init, detail: 1 }),
+        );
+        screen.dispatchEvent(
+          new MouseEvent("mousemove", { ...init, clientX: r.left + 65 }),
+        );
+        return { x: r.left + 160, y: r.top - 80 };
+      });
+      await browser.execute((ending) => {
+        const other = document.querySelector('[data-dock-panel="editor"]')!;
+        const init = {
+          bubbles: true,
+          pointerId: 7,
+          pointerType: "mouse",
+          isPrimary: true,
+          buttons: 0,
+        };
+        if (ending === "blur") window.dispatchEvent(new Event("blur"));
+        else if (ending === "outside-up") {
+          other.addEventListener(
+            "mouseup",
+            (event) => event.stopPropagation(),
+            { once: true },
+          );
+          other.dispatchEvent(new PointerEvent("pointerup", init));
+          other.dispatchEvent(
+            new MouseEvent("mouseup", { bubbles: true, buttons: 0 }),
+          );
+        } else
+          (ending === "lostpointercapture"
+            ? document.querySelector(
+                ".terminal-view.active-pane .xterm-screen",
+              )!
+            : other
+          ).dispatchEvent(
+            new PointerEvent(
+              ending === "buttons=0" ? "pointermove" : ending,
+              init,
+            ),
+          );
+      }, ending);
+      const selected = await query();
+      expect(selected.length).toBeGreaterThan(0);
+      expect(selected.length).toBeLessThan(15);
+      const slider = await $(
+        ".terminal-view.active-pane .scrollbar.vertical .slider",
+      ).getAttribute("style");
+      await browser.execute((point) => {
+        document.querySelector('[data-dock-panel="editor"]')!.dispatchEvent(
+          new MouseEvent("mousemove", {
+            bubbles: true,
+            buttons: 0,
+            clientX: point.x,
+            clientY: point.y,
+          }),
+        );
+      }, point);
+      await browser.pause(200);
+      expect(await query()).toBe(selected);
+      expect(
+        await $(
+          ".terminal-view.active-pane .scrollbar.vertical .slider",
+        ).getAttribute("style"),
+      ).toBe(slider);
+    }
+    // xterm's scrollbar can suppress mousedown; its pointer-only session must
+    // still end on focus loss, before subsequent moves can scroll it.
+    const grip = await browser.execute(() => {
+      const r = document
+        .querySelector(
+          ".terminal-view.active-pane .scrollbar.vertical .slider",
+        )!
+        .getBoundingClientRect();
+      return {
+        x: Math.round(r.left + r.width / 2),
+        y: Math.round(r.top + r.height / 2),
+      };
+    });
+    await browser
+      .action("pointer")
+      .move(grip)
+      .down({ button: 0 })
+      .move({ x: grip.x, y: grip.y - 20, duration: 50 })
+      .perform(true);
+    await browser.execute(() => window.dispatchEvent(new Event("blur")));
+    const settled = await $(
+      ".terminal-view.active-pane .scrollbar.vertical .slider",
+    ).getAttribute("style");
+    await browser.execute(
+      (grip) =>
+        document.dispatchEvent(
+          new PointerEvent("pointermove", {
+            bubbles: true,
+            pointerId: 1,
+            pointerType: "mouse",
+            isPrimary: true,
+            buttons: 1,
+            clientX: grip.x,
+            clientY: grip.y - 60,
+          }),
+        ),
+      grip,
+    );
+    await browser.pause(150);
+    expect(
+      await $(
+        ".terminal-view.active-pane .scrollbar.vertical .slider",
+      ).getAttribute("style"),
+    ).toBe(settled);
+    await browser.releaseActions();
+    expect(
+      await browser.execute(() =>
+        getComputedStyle(
+          document.querySelector(".dock-header")!,
+        ).getPropertyValue("-webkit-user-select"),
+      ),
+    ).toBe("none");
+    expect(
+      await browser.execute(() =>
+        getComputedStyle(
+          document.querySelector(".xterm-helper-textarea")!,
+        ).getPropertyValue("-webkit-user-select"),
+      ),
+    ).toBe("text");
   });
 });

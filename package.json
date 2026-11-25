@@ -25,6 +25,8 @@
     "test:integration": "bash scripts/cargo.sh test --test integration --locked",
     "test:desktop": "node scripts/desktop-test.mjs",
     "test:perf": "node scripts/perf.mjs",
+    "test:perf:frontend": "node scripts/perf-frontend.mjs",
+    "test:perf:preview": "node scripts/perf-preview.mjs",
     "check:generated": "bash scripts/cargo.sh test --test generated --locked",
     "check:licenses": "bash scripts/licenses.sh --force",
     "desktop:build": "bash scripts/desktop-build.sh",
@@ -40,6 +42,9 @@
     "check:vendor": "node scripts/check-vendor.mjs",
     "desktop:build:perf": "bash scripts/desktop-build.sh --release",
     "test:desktop:perf": "node scripts/desktop-test.mjs --performance",
+    "test:desktop:open": "node scripts/desktop-test.mjs --open-performance",
+    "test:desktop:typing": "node scripts/desktop-test.mjs --typing-performance",
+    "test:desktop:memory": "node scripts/desktop-test.mjs --memory",
     "test:updates": "bash scripts/cargo.sh test --test updates --locked",
     "test:release": "node --test tests/release.test.mjs",
     "test:disk-full": "bash scripts/disk-full-macos.sh",
@@ -114,6 +119,9 @@
       "serialize-javascript": "7.1.4",
       "basic-ftp": "6.2.3",
       "@puppeteer/browsers": "3.2.6"
+    },
+    "patchedDependencies": {
+      "monaco-editor@0.57.0": "patches/monaco-editor@0.57.0.patch"
     }
   }
 }

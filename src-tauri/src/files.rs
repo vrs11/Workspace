@@ -223,16 +223,51 @@ impl Workspace {
         name: &str,
     ) -> Result<Response> {
         security::name(name)?;
-        self.rename_path(entry, parent, Path::new(name))
+        self.rename_path(entry, parent, Path::new(name), None)
     }
     pub fn move_entry(&mut self, entry: &str, parent: Option<&str>) -> Result<Response> {
         let source = self.entry(entry)?;
         let name = source
             .file_name()
             .ok_or_else(|| AppError::new("unsafePath", "Project root cannot be moved"))?;
-        self.rename_path(entry, parent, Path::new(name))
+        self.rename_path(entry, parent, Path::new(name), None)
     }
-    fn rename_path(&mut self, entry: &str, parent: Option<&str>, name: &Path) -> Result<Response> {
+    pub fn move_entry_with_conflict(
+        &mut self,
+        entry: &str,
+        parent: Option<&str>,
+        conflict: crate::dto::FileConflictPolicy,
+        storage: &Storage,
+    ) -> Result<Response> {
+        use crate::dto::FileConflictPolicy;
+        if conflict == FileConflictPolicy::Reject {
+            return self.move_entry(entry, parent);
+        }
+        let path = self.entry(entry)?;
+        let (from, leaf) = security::parent(&self.dir, &path)?;
+        if conflict == FileConflictPolicy::Replace {
+            return self.rename_path(entry, parent, &leaf, Some(storage));
+        }
+        let directory = from.symlink_metadata(&leaf)?.is_dir();
+        for number in 0..1000 {
+            let name = crate::file_copy::copy_name(&leaf, number, directory);
+            match self.rename_path(entry, parent, &name, None) {
+                Err(error) if error.code == "alreadyExists" => continue,
+                result => return result,
+            }
+        }
+        Err(AppError::new(
+            "alreadyExists",
+            "Too many copies have this name. Choose another folder.",
+        ))
+    }
+    fn rename_path(
+        &mut self,
+        entry: &str,
+        parent: Option<&str>,
+        name: &Path,
+        replacement_storage: Option<&Storage>,
+    ) -> Result<Response> {
         security::relative(name)?;
         let source = self.entry(entry)?;
         if self
@@ -256,9 +291,58 @@ impl Workspace {
         }
         let (from, leaf) = security::parent(&self.dir, &source)?;
         let to = security::directory(&self.dir, &target_base)?;
-        rename_noreplace(&from, &leaf, &to, name)
-            .map_err(|error| error.file_context("rename or move", &target_base.join(name)))?;
         let target = target_base.join(name);
+        if target == source {
+            return self.list(parent);
+        }
+        let result = if let Some(storage) = replacement_storage {
+            match to.symlink_metadata(name) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    rename_noreplace(&from, &leaf, &to, name)
+                }
+                Err(error) => Err(error.into()),
+                Ok(_) => {
+                    if source.starts_with(&target)
+                        || storage
+                            .root
+                            .canonicalize()?
+                            .starts_with(Path::new(&self.project.root).join(&target))
+                    {
+                        return Err(AppError::new(
+                            "unsafePath",
+                            "A destination containing the source or Workspace's recovery data cannot be replaced.",
+                        ));
+                    }
+                    if self
+                        .documents
+                        .values()
+                        .any(|d| Path::new(&d.dto.path).starts_with(&target))
+                        || self
+                            .media
+                            .values()
+                            .any(|m| Path::new(&m.info.path).starts_with(&target))
+                    {
+                        return Err(AppError::conflict(
+                            "Close the destination's editors and previews before replacing it",
+                        ));
+                    }
+                    let expected = entry_fingerprint(&to, name)?.0;
+                    rename_with_recovery(
+                        &from,
+                        &leaf,
+                        &to,
+                        name,
+                        &self.project.id,
+                        &target,
+                        storage,
+                        &expected,
+                    )
+                }
+            }
+        } else {
+            rename_noreplace(&from, &leaf, &to, name)
+        };
+        result.map_err(|error| error.file_context("rename or move", &target_base.join(name)))?;
         let affected = self
             .entries
             .iter()
@@ -579,6 +663,94 @@ impl DirectoryIdentity {
         }
     }
 }
+/// Preserve a replaced object before publishing a move. Publication remains
+/// exclusive: another writer's new destination is never overwritten. If it
+/// fails, restore the old object, or leave its durable recovery available.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rename_with_recovery(
+    from: &Dir,
+    source: &Path,
+    to: &Dir,
+    target: &Path,
+    scope: &str,
+    path: &Path,
+    storage: &Storage,
+    expected: &str,
+) -> Result<()> {
+    if entry_fingerprint(to, target)?.0 != expected {
+        return Err(AppError::conflict(
+            "The destination changed. Nothing was replaced; review the move again.",
+        ));
+    }
+    let metadata = to.symlink_metadata(target)?;
+    let directory = metadata.is_dir() && !metadata.file_type().is_symlink();
+    let identity = if directory {
+        DirectoryIdentity::read(&security::directory(to, target)?)?
+    } else {
+        DirectoryIdentity::file(to, target)?
+    };
+    let backup = Dir::open_ambient_dir(&storage.root, cap_std::ambient_authority())?;
+    if !identity.same_volume(&DirectoryIdentity::read(&backup)?) {
+        return Err(AppError::new(
+            "crossDevice",
+            "The existing item cannot be retained in recovery on this volume. Choose Keep both or another folder.",
+        ));
+    }
+    let key = uuid::Uuid::new_v4().to_string();
+    let retained = format!(
+        "trash-{key}.{}",
+        if directory { "directory" } else { "file" }
+    );
+    storage.write(
+        &format!("trash-{key}.json"),
+        &Trash {
+            version: if directory { 2 } else { 3 },
+            scope: scope.into(),
+            path: crate::documents::path_token(path),
+            hash: None,
+            mode: None,
+            directory: directory.then_some(identity.clone()),
+            file: (!directory).then_some(identity.clone()),
+            #[cfg(windows)]
+            native_backup: None,
+        },
+    )?;
+    if entry_fingerprint(to, target)?.0 != expected {
+        return Err(AppError::conflict(
+            "The destination changed. Nothing was replaced; review the move again.",
+        ));
+    }
+    rename_noreplace(to, target, &backup, Path::new(&retained))?;
+    let result = (|| {
+        let retained_identity = if directory {
+            DirectoryIdentity::read(&security::directory(&backup, Path::new(&retained))?)?
+        } else {
+            DirectoryIdentity::file(&backup, Path::new(&retained))?
+        };
+        if retained_identity != identity {
+            return Err(AppError::conflict(
+                "The destination changed while being retained. The source was kept.",
+            ));
+        }
+        sync_directory_move(to, &backup)?;
+        rename_noreplace(from, source, to, target)
+    })();
+    if let Err(error) = result {
+        if rename_noreplace(&backup, Path::new(&retained), to, target).is_err() {
+            return Err(AppError::new(
+                &error.code,
+                format!(
+                    "{} The previous destination remains in private recovery; use Restore deleted file or folder.",
+                    error.message
+                ),
+            ));
+        }
+        sync_directory_move(&backup, to)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn sync_directory_move(from: &Dir, to: &Dir) -> Result<()> {
     #[cfg(unix)]
     {

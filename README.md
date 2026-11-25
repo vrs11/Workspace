@@ -4,13 +4,20 @@ A local desktop workspace using Tauri 2, React, Monaco, installed Git and native
 
 Open a folder, trust it, edit or run a command, inspect visual diffs, stage selected files or Git hunks, review staged changes, commit, and push separately through graphical controls. Git controls do not depend on the terminal. Changes and History share the Git title row. The branch button opens branches; the compact icons refresh/fetch/pull/push, with names in their tooltips. The ⌄ menu contains New branch, Stashes, Save stash and Repository details (path, upstream, author and signing). Working/Staged groups appear only when nonempty and can collapse in a shared file tree. Staging opens the commit composer; its header collapses it without clearing the draft. Commit and push remain separate. Hooks, signing and credential helpers remain active; pull is fast-forward-only.
 
+Search and Git commands run in the background while file browsing and editing
+remain available. Fetches, pushes and commits allow file saves. Branch switches,
+pulls and stash changes that replace working files temporarily guard conflicting
+disk writes; editing and recovery checkpoints continue. Finish active Git
+commands before switching projects, quitting or installing an update.
+
 Image previews zoom with the scroll wheel around the pointer; drag the image to pan, or choose Fit to reset. Raster 100% maps one source pixel to one display pixel, including Retina displays. Smooth scaling is the default; Source pixels preserves original pixels while enlarging and is available in Image rendering. SVG is rendered at its target layout size for vector sharpness. Panels remember their positions and sizes when hidden/reopened. Use the panel × to hide it and Workspace layout to show it again. Each trusted writable project stores its workspace arrangement, tab references, explorer expansion/views and terminal geometry in `.agent-workspace/workspace.json`; the directory ignores its own contents in Git. Folder switches and quit flush pending layout changes. Restricted/read-only folders retain a private fallback and show a notice. Global preferences, trust and unsaved editor recovery remain in private app data. Project settings never contain terminal commands, transcripts or live process IDs.
 
 Explorer supports Cmd/Ctrl-click to select individual items, Shift-click for a
 range, and Cmd/Ctrl+A for all visible rows. Drag a selection into a project
 folder to move it, or out to a file manager to move the saved files. Drop files/folders from
 the OS into Explorer to move them into the project; editor drops open in place.
-Existing destinations are never overwritten. Explorer moves across disks are
+Name conflicts offer Cancel, Keep both, or Replace. Keep both chooses a free
+name; Replace retains the previous item in private recovery. Explorer moves across disks are
 refused without changing the sources; use the system file manager for those. Delete confirms the selected files and folders and keeps recovery copies.
 Dropping local files onto the editor opens them in place, including files outside
 the project. External tab references and recovery remain in private app data.
@@ -56,7 +63,57 @@ pnpm check:release-boundary
 
 `pnpm dev` starts desktop development. `pnpm build` creates an **optimized, unsigned development package**. `desktop:build` creates a separate test executable in `artifacts/desktop-test`, containing an embedded WebDriver and test app-data override. Never distribute that executable. Ordinary and test frontend assets use separate `dist` and `dist-desktop-test` directories. Tests use their own application identity and disposable data; leave existing user apps running. Native desktop tests run one at a time and use disposable repositories and a local bare remote. No implementation remote is pushed.
 
+Set `AW_DESKTOP_CODEX` to an installed Codex executable when running
+`pnpm test:desktop:interaction` to include the Codex mouse-selection regression.
+It checks Shift-selection and opening Quick open on mouse release inside the
+real TUI without submitting a model prompt. macOS uses native modifier and mouse
+events for the drag; the fixture refuses mouse input outside its own window.
+
 Optimized measurements use `pnpm test:perf:desktop` for normal-process startup/all-WebKit resources, and `pnpm desktop:build:perf` then `pnpm test:desktop:perf` for actual editor/input paint. Run these and all GUI suites sequentially. An active visible desktop is required for foreground acceptance; hidden views are recorded as blocked. `pnpm test:disk-full` tests actual ENOSPC on a disposable macOS volume. Linux native prerequisites support `pnpm test:glib`; `pnpm check:windows-api` checks APIs with official Zig 0.17.0 and the Windows GNU Rust target, without executing Windows code.
+
+`pnpm test:perf:frontend [git-ref]` compares preview parsing against the selected
+Git revision (default `HEAD`), checks CSV/TSV compatibility, and measures binary
+terminal decoding and retained preview elements. It writes
+`artifacts/performance/frontend.json`. These are Node/jsdom microbenchmarks;
+browser layout, paint, native IPC latency and total process memory require the
+desktop measurements above. Optional `baseline-dist` and `optimized-dist`
+directories under `artifacts/performance/` are included in the size comparison.
+
+On macOS, `pnpm desktop:build:perf` then `pnpm test:desktop:memory` measures
+editor and language-worker retention in the isolated optimized app. It records
+aggregate RSS and physical footprint per stage in
+`artifacts/evidence/desktop/memory.json`, checks unused worker cleanup, and
+verifies diagnostics after reopening files. These include the desktop driver
+and do not certify the ordinary application's absolute memory budget.
+
+`pnpm desktop:build:perf` then `pnpm test:desktop:open` checks cached file-open
+latency in the visible native editor: five warm-ups, thirty measured reopens,
+and two animation frames after file content appears. The p95 limit is 150 ms;
+results go to `artifacts/evidence/performance-open.json`. Set
+`AW_PERF_OPEN_TRACE=1` to include timings of public editor calls when diagnosing
+a regression. This focused run does not evaluate typing, search or idle budgets.
+
+`pnpm desktop:build:perf` then `pnpm test:desktop:typing` checks typing under
+continuous native terminal output and again during project search. It measures
+60 characters per phase through two visible animation frames, verifies the exact
+saved text and the output producer, and retains the 50 ms p95 typing budget.
+Results go to `artifacts/evidence/performance-typing.json`; input-handler and
+frame timings are recorded separately. Terminal output reaches xterm in ordered
+8 KiB slices, awaiting each parser callback before queuing another slice.
+
+Markdown previews reuse unchanged rendered blocks and sanitize only new or
+changed blocks. The complete source is still lexed in the worker to preserve
+reference links, fences and list structure. Raw HTML that can span blocks uses
+the complete-document fallback; HTML, CSV and TSV retain their existing parsing
+paths. Heading anchors stay unique through edits and reordering. Source/output
+limits and image/link restrictions apply to the entire preview, including
+cached blocks. Caches belong to one visible preview and are discarded on close.
+
+`pnpm test:perf:preview [git-ref]` measures large-Markdown edits and repeated
+headings against full-document rendering, checking complete sanitized markup
+after every edit. It records worker and DOM CPU time in
+`artifacts/performance/preview.json`. These Node/jsdom measurements exclude
+native WebView layout, paint and physical input.
 
 Dependency directories (`node_modules/`, `vendor/`), compiler outputs, caches,
 packages and test artifacts are ignored. Installation and native command wrappers
@@ -90,6 +147,11 @@ support up to 10,000 rows and 256 columns. Larger files remain available in Code
 
 Syntax highlighting detects the complete bundled Monaco language registry (92 modes in the current build): TypeScript/JavaScript and JSX/TSX, HTML/CSS/SCSS, Java/Kotlin, Python, Go, Rust, C/C++/C#, PHP, Ruby, Swift, SQL, JSON/YAML, shell and common configuration formats. Dockerfile and Makefile work without extensions; TOML has its own grammar. Vue/Svelte/Astro use HTML/template highlighting. Select a language in the status bar for an unknown extension. Diffs use the same detection. This is syntax support, not a bundled language-server/build/debug system.
 
+Language services release unused compiler workers ten seconds after their last
+model closes or changes language. Quick switches reuse the worker; reopening a
+file starts its language service again. Open editors and diff models retain
+their workers, diagnostics, completion and unsaved text.
+
 Open an image, video or audio file from Files or Quick open to preview it in an editor tab. Images offer Fit/50/100/200% zoom; SVG can also **Open as code**. Audio/video offer native play/pause, volume and seeking without autoplay. Space, arrows and M control the focused player; image fit/zoom and these bindings are configurable. Reload preview reads the current file. Supported extensions include PNG/JPEG/GIF/WebP/AVIF/BMP/ICO/SVG/TIFF, MP4/MOV/WebM/OGV/MKV and MP3/WAV/M4A/AAC/OGG/Opus/FLAC/AIFF; actual codec support depends on the installed system WebView. Decode failures explain the next step and preserve bytes. Images are limited to 32 MiB; large audio/video use bounded range reads instead of loading the entire file. Preview URLs are scoped, temporary and revoked on close/project switch.
 
 **Settings → Keyboard shortcuts** lists workspace, terminal, explorer, Git, media and the complete bundled editor keymap. Search by action, key or command ID. Edit or record a binding, add alternatives separated by `;`, use two-step chords such as `Ctrl+K Ctrl+S`, or leave it empty to unassign. Restore individual/all defaults. Platform defaults are populated; editor actions without upstream defaults show Unassigned. Contextual editor conditions remain active. Changes persist and apply immediately without resetting models or terminals. Raw PTY control keys and IME/AltGraph input stay with the program.
@@ -109,7 +171,7 @@ Folders begin restricted: browsing and read-only inspection are available; saves
 
 The default layout has Explorer on the left, a vertical Git pane on the right, and a dedicated Terminal below the editor. Drag a pane header onto an edge target, or use its three-dot menu to dock left/right/top/bottom or beside another pane. Explorer, both editor groups, Git, Terminal and Output can all move and resize. The Workspace layout button shows hidden panes and resets positions. Visible panes, their positions and divider sizes are saved per project. Moving a pane preserves the editor and running PTYs. Hovering a divider shows its resize cursor locally. A drag keeps that cursor only until release or cancellation (including Escape or app focus loss); ordinary editor text selection remains independent.
 
-Use **New** for a file/folder and **Actions** for Rename, Move, Delete or selecting a Git repository. Right-click an entry or press Shift+F10 for its context menu. Click a folder arrow to expand/collapse it; double-clicking the folder also toggles it. New items are created in the selected folder or the selected file’s parent; a new file opens for editing. Duplicate names remain in the dialog for correction, with no overwrite.
+Use **New** for a file/folder and **Actions** for Rename, Move, Delete or selecting a Git repository. Right-click an entry or press Shift+F10 for its context menu. Click a folder arrow to expand/collapse it; double-clicking the folder also toggles it. New items are created in the selected folder or the selected file’s parent; a new file opens for editing and a new folder is selected and scrolled into view. Duplicate names remain in the dialog for correction, with no overwrite.
 
 In Explorer, single-click to select a file and double-click to open it. Enter
 opens the focused file. Selection and dragging leave closed files closed.
@@ -136,7 +198,7 @@ and ignored files gray. Unchanged files keep the normal color. Folders reflect
 changes inside them; small status badges and tooltips explain the colors. Unsaved
 edits to tracked files turn blue immediately. These indicators work with Git hidden.
 
-Use Files and Search inside Explorer; Quick open remains a popup. Drag a file or folder onto another folder, or onto PROJECT FILES for the root. Hover over a closed folder to expand it. Moves never overwrite an existing destination; dirty editors offer Save, Discard or Cancel. Drag a file onto either editor to open it. Actions → Move to folder remains available for keyboard use.
+Use Files and Search inside Explorer; Quick open remains a popup. Drag a file or folder onto another folder, or onto PROJECT FILES for the root. Hover over a closed folder to expand it. Name conflicts offer Cancel, Keep both, or Replace; dirty editors offer Save, Discard or Cancel. Drag a file onto either editor to open it. Actions → Move to folder remains available for keyboard use.
 
 The editor shares one Monaco text model between views, with dirty indicators, undo/redo, find/replace, line navigation, save-all, and acknowledged private recovery checkpoints. Ordinary edits autosave after 15 seconds of inactivity, when switching apps or entering Terminal, and before file/project close, quit and explicit Git operations. Settings → Autosave controls the idle/focus triggers and idle interval. Cmd/Ctrl+S still saves manually. Autosave preserves undo and newer typing; conflicting/recovered/read-only buffers wait for review. Save failures leave a visible warning and Retry save, without overwriting another writer's changes. File moves/deletes and running-terminal termination retain their explicit decisions.
 
@@ -145,10 +207,17 @@ Use Alt+Shift+click to add/remove individual carets, or document Find → Select
 Explorer Search and Quick open support literal or regex queries. Content search uses Rust regex syntax, with invalid patterns shown inline. Regex replacement supports $1, ${name} and $$; project replacements require file selection and visual diff preview, and changed revisions are refused. An unrelated process can still race the final filesystem replacement; no unconditional compare-and-swap is claimed.
 
 Press Shift twice quickly to open Quick open using selected text from the editor,
-diff, terminal or ordinary text. File results update as you type; ↑/↓ selects a
+diff, terminal or ordinary text, or the focused file row in Explorer or Git. File results update as you type; ↑/↓ selects a
 file, Enter opens it and Escape closes the picker. Double Shift is its only default shortcut.
 Configure or disable Double Shift as `Shift Shift` in Keyboard shortcuts. Holding
 Shift or using it with other keys does not open the picker.
+Quick open remembers Regex and Include ignored across reopening and app restarts.
+Use ↑/↓ to choose a result and Enter to open it, including after changing either option.
+Terminal programs receive ordinary mouse gestures normally. Hold Shift while
+dragging over visible terminal text to select it through xterm; releasing the
+mouse with a nonempty selection opens Quick open with that text. Empty clicks,
+Escape, releasing Shift early and interrupted gestures do not open the picker.
+Copy and Double Shift also read xterm's current highlighted selection.
 
 Warning/choice dialogs focus the default button. Arrow keys move between enabled
 buttons, Enter activates the focused one and Escape cancels. Text inputs keep

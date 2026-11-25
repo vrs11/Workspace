@@ -5,9 +5,10 @@ import { pixelFixture } from "./png";
 import { browser } from "@wdio/globals";
 import { execFileSync } from "node:child_process";
 const performanceSuite = process.env.AW_DESKTOP_PERFORMANCE_ONLY === "1";
+const memorySuite = process.env.AW_DESKTOP_MEMORY_ONLY === "1";
 const packaged =
   process.platform === "darwin" &&
-  (performanceSuite || process.env.AW_DESKTOP_PACKAGED === "1");
+  (performanceSuite || memorySuite || process.env.AW_DESKTOP_PACKAGED === "1");
 const desktopBinary =
   process.env.AW_DESKTOP_BINARY ??
   (packaged
@@ -51,11 +52,14 @@ if (!process.env.AW_DESKTOP_PROJECT) {
   run("config", "core.hooksPath", join(project, ".git", "hooks"));
   writeFileSync(
     join(project, "hello.ts"),
-    performanceSuite
+    performanceSuite || memorySuite
       ? 'export const greeting = "hello";\n' +
           "// ordinary cached text line\n".repeat(3000)
       : 'export const greeting = "hello";\n',
   );
+  if (memorySuite) {
+    writeFileSync(join(project, "hello.js"), "export const count = 1;\n");
+  }
   if (process.env.AW_DESKTOP_INTERACTION_ONLY === "1")
     writeFileSync(
       join(project, "hello-extra.ts"),
@@ -161,33 +165,37 @@ export const config = {
   runner: "local",
   specs: [
     resolve(
-      process.env.AW_DESKTOP_VIEWS_ONLY === "1"
-        ? "tests/desktop/editor-views.spec.ts"
-        : process.env.AW_DESKTOP_INTEROP_ONLY === "1"
-          ? "tests/desktop/interoperability.spec.ts"
-          : process.env.AW_DESKTOP_FILES_ONLY === "1"
-            ? "tests/desktop/file-transfer.spec.ts"
-            : performanceSuite
-              ? "tests/desktop/performance.spec.ts"
-              : process.env.AW_DESKTOP_STABILITY_ONLY === "1"
-                ? "tests/desktop/stability.spec.ts"
-                : process.env.AW_DESKTOP_REPAIR_ONLY === "1"
-                  ? "tests/desktop/repair.spec.ts"
-                  : process.env.AW_DESKTOP_LAUNCH_ONLY === "1"
-                    ? "tests/desktop/launch.spec.ts"
-                    : process.env.AW_DESKTOP_INTERACTION_ONLY === "1"
-                      ? "tests/desktop/interaction.spec.ts"
-                      : process.env.AW_DESKTOP_DOCKING_ONLY === "1"
-                        ? "tests/desktop/docking.spec.ts"
-                        : process.env.AW_DESKTOP_EXPLORER_ONLY === "1"
-                          ? "tests/desktop/explorer.spec.ts"
-                          : process.env.AW_DESKTOP_EDITOR_ONLY === "1"
-                            ? "tests/desktop/editor.spec.ts"
-                            : process.env.AW_DESKTOP_FEATURES_ONLY === "1"
-                              ? "tests/desktop/features.spec.ts"
-                              : process.env.AW_DESKTOP_POINTER_ONLY === "1"
-                                ? "tests/desktop/pointer.spec.ts"
-                                : "tests/desktop/workflow.spec.ts",
+      process.env.AW_DESKTOP_TERMINAL_DROP_ONLY === "1"
+        ? "tests/desktop/terminal-drop.spec.ts"
+        : process.env.AW_DESKTOP_VIEWS_ONLY === "1"
+          ? "tests/desktop/editor-views.spec.ts"
+          : process.env.AW_DESKTOP_INTEROP_ONLY === "1"
+            ? "tests/desktop/interoperability.spec.ts"
+            : process.env.AW_DESKTOP_FILES_ONLY === "1"
+              ? "tests/desktop/file-transfer.spec.ts"
+              : memorySuite
+                ? "tests/desktop/memory.spec.ts"
+                : performanceSuite
+                  ? "tests/desktop/performance.spec.ts"
+                  : process.env.AW_DESKTOP_STABILITY_ONLY === "1"
+                    ? "tests/desktop/stability.spec.ts"
+                    : process.env.AW_DESKTOP_REPAIR_ONLY === "1"
+                      ? "tests/desktop/repair.spec.ts"
+                      : process.env.AW_DESKTOP_LAUNCH_ONLY === "1"
+                        ? "tests/desktop/launch.spec.ts"
+                        : process.env.AW_DESKTOP_INTERACTION_ONLY === "1"
+                          ? "tests/desktop/interaction.spec.ts"
+                          : process.env.AW_DESKTOP_DOCKING_ONLY === "1"
+                            ? "tests/desktop/docking.spec.ts"
+                            : process.env.AW_DESKTOP_EXPLORER_ONLY === "1"
+                              ? "tests/desktop/explorer.spec.ts"
+                              : process.env.AW_DESKTOP_EDITOR_ONLY === "1"
+                                ? "tests/desktop/editor.spec.ts"
+                                : process.env.AW_DESKTOP_FEATURES_ONLY === "1"
+                                  ? "tests/desktop/features.spec.ts"
+                                  : process.env.AW_DESKTOP_POINTER_ONLY === "1"
+                                    ? "tests/desktop/pointer.spec.ts"
+                                    : "tests/desktop/workflow.spec.ts",
     ),
   ],
   maxInstances: 1,
@@ -215,7 +223,10 @@ export const config = {
   connectionRetryTimeout: 60000,
   mochaOpts: {
     grep: process.env.AW_DESKTOP_GREP,
-    timeout: process.env.AW_DESKTOP_STABILITY_ONLY === "1" ? 300000 : 180000,
+    timeout:
+      process.env.AW_DESKTOP_STABILITY_ONLY === "1" || memorySuite
+        ? 300000
+        : 180000,
     bail: process.env.AW_DESKTOP_VIEWS_ONLY !== "1",
   },
   before: async () => {
@@ -227,6 +238,35 @@ export const config = {
       throw new Error(
         "Desktop guest driver missing: rebuild isolated desktop assets with VITE_DESKTOP_TEST=true",
       );
+    if (packaged) {
+      // LaunchServices may create the window behind another app. Clipboard and
+      // keyboard tests need the isolated fixture's native WebView to own focus.
+      await browser.execute(async () => {
+        const { window: windows, webview } = (
+          window as unknown as {
+            __TAURI__: {
+              window: {
+                getCurrentWindow(): {
+                  show(): Promise<void>;
+                  setFocus(): Promise<void>;
+                };
+              };
+              webview: {
+                getCurrentWebview(): {
+                  show(): Promise<void>;
+                  setFocus(): Promise<void>;
+                };
+              };
+            };
+          }
+        ).__TAURI__;
+        await windows.getCurrentWindow().show();
+        await webview.getCurrentWebview().show();
+        await windows.getCurrentWindow().setFocus();
+        await webview.getCurrentWebview().setFocus();
+      });
+      await browser.waitUntil(() => browser.execute(() => document.hasFocus()));
+    }
   },
   outputDir: "./artifacts/evidence/desktop",
   beforeTest: async (test: { title: string }) =>

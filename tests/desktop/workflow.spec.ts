@@ -30,7 +30,13 @@ describe("real native GUI workflow", () => {
       async () => (await $$(".trust-banner")).length === 0,
     );
     await $('.explorer [role="treeitem"]').waitForDisplayed();
-    await $('.explorer [role="treeitem"]').doubleClick();
+    await browser.execute(() => {
+      document
+        .querySelector('.explorer [role="treeitem"]')!
+        .dispatchEvent(
+          new MouseEvent("dblclick", { bubbles: true, detail: 2 }),
+        );
+    });
     await $(".monaco-editor").waitForDisplayed();
     console.info("Editor ready");
     await browser.execute(() => {
@@ -524,6 +530,7 @@ describe("real native GUI workflow", () => {
     await row.click();
     await $(".monaco-diff-editor").waitForDisplayed();
     await $("button=Stage hunk 1").click();
+    await $("#commit-message").waitForDisplayed();
     await $("#commit-message").setValue(
       "Reviewed ordinary CLI and selected project replacement",
     );
@@ -727,7 +734,7 @@ describe("real native GUI workflow", () => {
     );
     await $('[aria-label="Command palette"]').click();
     await $('[aria-label="Filter commands"]').setValue("Restore deleted file");
-    await $("button=Restore deleted file").click();
+    await $("button=Restore deleted file or folder").click();
     await $('[role="dialog"] button.primary').waitForDisplayed();
     await $('[role="dialog"] button.primary').click();
     await browser.waitUntil(() =>
@@ -748,7 +755,14 @@ describe("real native GUI workflow", () => {
     const root = process.env.AW_DESKTOP_PROJECT!;
     const data = process.env.AW_DESKTOP_DATA!;
     const text = 'export const restored = "acknowledged recovery 🌍";\n';
-    await $(".explorer").$("span=hello.ts").click();
+    await browser.execute(() => {
+      document
+        .querySelector('.tree-label[title="hello.ts"]')!
+        .closest('[role="treeitem"]')!
+        .dispatchEvent(
+          new MouseEvent("dblclick", { bubbles: true, detail: 2 }),
+        );
+    });
     await $(".main-editor .monaco-editor").waitForDisplayed();
     await browser.execute((value: string) => {
       const input = document.querySelector<HTMLTextAreaElement>(

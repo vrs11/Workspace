@@ -1,3 +1,4 @@
+import type { MonacoApi } from "./monaco";
 import type * as Monaco from "monaco-editor";
 import { useApp } from "../../shared/state/store";
 import { installEditorInteractions } from "./interactions";
@@ -32,7 +33,7 @@ if (import.meta.hot)
 export function leaseEditorView(
   scope: string,
   group: string,
-  monaco: typeof Monaco,
+  monaco: MonacoApi,
   container: HTMLElement,
   options: Monaco.editor.IStandaloneEditorConstructionOptions,
 ) {

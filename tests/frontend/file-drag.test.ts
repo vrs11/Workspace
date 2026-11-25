@@ -107,3 +107,79 @@ it("starts only held pointer gestures and cleans up cancelled drags", () => {
   window.dispatchEvent(event({ clientX: 8 }));
   expect(start).toHaveBeenCalledTimes(1);
 });
+
+it("routes native terminal drops with the frozen Explorer selection before drag-end clears it", async () => {
+  const callbacks = new Map<string, (event: { payload: unknown }) => void>();
+  vi.mocked(listen).mockImplementation(async (name, handler) => {
+    callbacks.set(name, handler as (event: { payload: unknown }) => void);
+    return () => {};
+  });
+  const host = document.createElement("div"),
+    target = document.createElement("span");
+  host.className = "terminal-emulator";
+  host.append(target);
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: () => target,
+  });
+  vi.mocked(rpc).mockResolvedValue({ type: "ok" });
+  const open = vi.fn(),
+    drop = vi.fn();
+  window.addEventListener("workspace-file-drop", drop);
+  const stop = await installFileDrops(open);
+  try {
+    const entries = ["a", "b"].map((id) => ({
+      id,
+      name: id,
+      path: id,
+      kind: "file",
+    }));
+    await startFileDrag("project", entries);
+    callbacks.get("workspace-native-file")!({
+      payload: { phase: "drop", x: 10, y: 20, offer: "os-offer", folder: null },
+    });
+    callbacks.get("workspace-native-file-end")!({ payload: null });
+    expect(open).not.toHaveBeenCalled();
+    expect(drop).toHaveBeenCalledOnce();
+    expect((drop.mock.calls[0][0] as CustomEvent).detail).toEqual({
+      target,
+      drag: { scope: "project", entries },
+      offer: "os-offer",
+      folder: null,
+    });
+  } finally {
+    stop();
+    window.removeEventListener("workspace-file-drop", drop);
+  }
+});
+
+it.each(["hidden", "lostpointercapture"])(
+  "disarms pending file drags on %s",
+  (reason) => {
+    const initial = new PointerEvent("pointerdown", {
+      pointerId: 1,
+      button: 0,
+      pointerType: "mouse",
+    });
+    const start = vi.fn();
+    const clear = armFileDrag(initial, start);
+    try {
+      if (reason === "hidden") {
+        vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+        document.dispatchEvent(new Event("visibilitychange"));
+      } else {
+        window.dispatchEvent(new PointerEvent(reason, { pointerId: 1 }));
+      }
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          pointerId: 1,
+          buttons: 1,
+          clientX: 30,
+        }),
+      );
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      clear();
+    }
+  },
+);

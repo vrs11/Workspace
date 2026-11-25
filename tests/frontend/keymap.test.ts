@@ -11,6 +11,38 @@ afterEach(() => {
   useApp.setState({ settings: null });
   document.body.innerHTML = "";
 });
+it("yields workspace shortcuts to a visible modal even when focus is outside it", () => {
+  useApp.setState({
+    settings: {
+      keybindings: { "app.quickOpen": ["ArrowDown"] },
+    } as unknown as NonNullable<ReturnType<typeof useApp.getState>["settings"]>,
+  });
+  document.body.innerHTML =
+    '<div class="dialog-content" role="dialog"></div><div role="dialog" class="monaco-widget"></div>';
+  const receive = vi.fn((event: Event) => event.preventDefault());
+  window.addEventListener("workspace-command", receive);
+  const stop = installShortcutRouter();
+  const press = () => {
+    const event = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      code: "ArrowDown",
+      bubbles: true,
+      cancelable: true,
+    });
+    document.body.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    expect(press()).toBe(false);
+    expect(receive).not.toHaveBeenCalled();
+    document.querySelector<HTMLElement>(".dialog-content")!.hidden = true;
+    expect(press()).toBe(true);
+    expect(receive).toHaveBeenCalledOnce();
+  } finally {
+    stop();
+    window.removeEventListener("workspace-command", receive);
+  }
+});
 it("normalizes chords and platform modifiers without mixing text and physical keys", () => {
   expect(normalizeShortcut("ctrl+shift+= ctrl+c")).toBe(
     "Ctrl+Shift+Equal Ctrl+C",

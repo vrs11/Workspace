@@ -1,11 +1,10 @@
-import { renderDocument } from "./previewParser";
-import type { PreviewFormat } from "./previewFormat";
-self.onmessage = (
-  event: MessageEvent<{ version: number; text: string; format: PreviewFormat }>,
-) => {
-  const { version, text, format } = event.data;
+import { createPreviewRenderer } from "./previewRenderer";
+import type { PreviewRequest } from "./previewProtocol";
+const render = createPreviewRenderer();
+self.onmessage = (event: MessageEvent<PreviewRequest>) => {
+  const { version } = event.data;
   try {
-    self.postMessage({ version, html: renderDocument(text, format) });
+    self.postMessage(render(event.data));
   } catch (error) {
     self.postMessage({
       version,

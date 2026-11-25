@@ -729,6 +729,37 @@ mod tests {
         drop(locked);
         worker.join().unwrap();
     }
+    #[test]
+    fn quick_open_option_patches_merge_across_registered_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let windows = Windows::new(temp.path().join("data")).unwrap();
+        let a = windows.register("main").unwrap();
+        let b = windows.register(CHILD).unwrap();
+        command(
+            &a,
+            Request::QuickOpenOptions {
+                regex: Some(true),
+                ignored: None,
+            },
+        )
+        .unwrap();
+        command(
+            &b,
+            Request::QuickOpenOptions {
+                regex: None,
+                ignored: Some(true),
+            },
+        )
+        .unwrap();
+        for state in [&a, &b] {
+            let Response::Bootstrap { settings, .. } = command(state, Request::Bootstrap).unwrap()
+            else {
+                panic!("Expected settings");
+            };
+            assert!(settings.quick_open_regex);
+            assert!(settings.quick_open_ignored);
+        }
+    }
     #[cfg(unix)]
     #[test]
     fn closing_one_windows_service_does_not_stop_another_windows_shell() {

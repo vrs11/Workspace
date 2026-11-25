@@ -136,6 +136,8 @@ it.each([
   "blur",
   "pagehide",
   "buttons=0",
+  "buttons=2",
+  "hidden",
   "unmount",
 ])(
   "cancels on %s, releases capture and removes listeners without moving a pane",
@@ -149,7 +151,11 @@ it.each([
         new KeyboardEvent("keydown", { key: "Escape", cancelable: true }),
       );
     else if (reason === "buttons=0") move({ buttons: 0 });
-    else if (reason === "unmount") cleanup?.();
+    else if (reason === "buttons=2") move({ buttons: 2 });
+    else if (reason === "hidden") {
+      vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+    } else if (reason === "unmount") cleanup?.();
     else
       window.dispatchEvent(
         reason.startsWith("pointer") || reason === "lostpointercapture"

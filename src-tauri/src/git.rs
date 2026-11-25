@@ -675,14 +675,14 @@ impl Workspace {
         }
         self.diffs.insert(
             id.clone(),
-            DiffSnapshot {
+            std::sync::Arc::new(DiffSnapshot {
                 entry: entry.into(),
                 staged,
                 signature: hash(&raw),
                 full: raw,
                 parts,
                 supported: unavailable.is_none(),
-            },
+            }),
         );
         Ok(Response::Diff {
             diff: Diff {

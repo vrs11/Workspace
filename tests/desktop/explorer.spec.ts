@@ -163,8 +163,6 @@ describe("clear explorer actions and actionable file errors", () => {
     await $("div=Move to folder…").click();
     await $("button=Project root").waitForDisplayed();
     await $("button=Project root").click();
-    await $("h2=Move destination name").waitForDisplayed();
-    await confirm();
     await browser.waitUntil(
       () =>
         existsSync(join(root, "child.txt")) &&
@@ -179,20 +177,40 @@ describe("clear explorer actions and actionable file errors", () => {
     await file("folder").waitForDisplayed();
     await startDrag('.tree-label[title="hello.ts"]');
     await dropOn('.tree-label[title="folder"]');
-    await $(".notice").waitForDisplayed();
-    expect(await $(".notice").getText()).toContain("folder/hello.ts");
-    expect(await $(".notice").getText()).toContain("already exists");
-    expect(await $(".notice").getText()).not.toMatch(
-      /[0-9a-f]{8}-[0-9a-f]{4}-/,
-    );
+    await $('[role="dialog"]').waitForDisplayed();
+    expect(await $('[role="dialog"]').getText()).toContain("already exists");
+    await $('[role="dialog"]').$('button=Cancel').click();
     expect(readFileSync(join(root, "hello.ts"), "utf8")).toBe(original);
     expect(readFileSync(join(root, "folder/hello.ts"), "utf8")).toBe(
       "destination stays",
     );
-    await $(".notice").$("button=Details").click();
-    await $("h2=Error details").waitForDisplayed();
-    expect(await $(".error-details").getText()).toContain("alreadyExists");
-    await $('button[aria-label="Close error details"]').click();
+    await startDrag('.tree-label[title="hello.ts"]');
+    await dropOn('.tree-label[title="folder"]');
+    await $('[role="dialog"]').$('button=Keep both').waitForDisplayed();
+    await $('[role="dialog"]').$('button=Keep both').click();
+    await browser.waitUntil(() =>
+      existsSync(join(root, "folder/hello copy.ts")),
+    );
+    expect(readFileSync(join(root, "folder/hello copy.ts"), "utf8")).toBe(
+      original,
+    );
+    expect(readFileSync(join(root, "folder/hello.ts"), "utf8")).toBe(
+      "destination stays",
+    );
+    writeFileSync(join(root, "hello.ts"), "replacement bytes");
+    await $('button[aria-label="Refresh files"]').click();
+    await file("hello.ts").waitForDisplayed();
+    await startDrag('.tree-label[title="hello.ts"]');
+    await dropOn('.tree-label[title="folder"]');
+    await $('[role="dialog"]').$('button=Replace').waitForDisplayed();
+    await $('[role="dialog"]').$('button=Replace').click();
+    await browser.waitUntil(() => !existsSync(join(root, "hello.ts")));
+    expect(readFileSync(join(root, "folder/hello.ts"), "utf8")).toBe(
+      "replacement bytes",
+    );
+    expect(readFileSync(join(root, "folder/hello copy.ts"), "utf8")).toBe(
+      original,
+    );
     await browser.saveScreenshot(
       "artifacts/evidence/desktop/explorer-errors.png",
     );

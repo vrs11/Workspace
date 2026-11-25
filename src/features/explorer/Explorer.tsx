@@ -10,9 +10,12 @@ import {
   RefreshCw,
   Ellipsis,
   Crosshair,
+  ChevronsDownUp,
+  ChevronsUpDown,
   ChevronDown as MenuArrow,
 } from "lucide-react";
 import type { Entry } from "../../generated/protocol";
+import type { FileConflictPolicy } from "../../generated/protocol";
 import { call, rpc } from "../../shared/ipc/client";
 import { useApp, perform, notice, reportError } from "../../shared/state/store";
 import {
@@ -50,6 +53,40 @@ function isOpenFile(entry: string) {
     state.tabs.some((tab) => tab.kind === "media" && tab.entry === entry)
   );
 }
+async function chooseMoveConflict(
+  sources: Entry[],
+  existing: Entry[],
+): Promise<FileConflictPolicy | null> {
+  const names = new Set<string>();
+  const conflicts = sources.filter((source) => {
+    const conflict =
+      names.has(source.name) ||
+      existing.some(
+        (entry) => entry.name === source.name && entry.id !== source.id,
+      );
+    names.add(source.name);
+    return conflict;
+  });
+  if (!conflicts.length) return "reject";
+  const choice = await ask({
+    title:
+      conflicts.length === 1
+        ? `“${conflicts[0].name}” already exists`
+        : `${conflicts.length} names already exist`,
+    description: `${conflicts
+      .slice(0, 12)
+      .map((entry) => entry.name)
+      .join(
+        "\n",
+      )}\nChoose Keep both to give incoming items unique names, or Replace to retain the existing items in recovery and put the incoming items in their place. This choice applies to conflicting items in this move.`,
+    choices: ["Keep both", "Replace"],
+  });
+  return choice === "Keep both"
+    ? "keepBoth"
+    : choice === "Replace"
+      ? "replace"
+      : null;
+}
 function Explorer({ active = true }: { active?: boolean }) {
   const visible = useDockVisible();
   const project = useApp((s) => s.project);
@@ -82,13 +119,14 @@ function Explorer({ active = true }: { active?: boolean }) {
   const setExpanded = (
     update: Set<string> | ((old: Set<string>) => Set<string>),
   ) =>
-    useApp.setState((s) => ({
-      explorerExpanded: [
-        ...(typeof update === "function"
+    useApp.setState((s) => {
+      const next =
+        typeof update === "function"
           ? update(new Set(s.explorerExpanded))
-          : update),
-      ],
-    }));
+          : update;
+      expandedRef.current = next;
+      return { explorerExpanded: [...next] };
+    });
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
   const [selected, setPrimary] = useState<Entry | null>(null);
@@ -112,6 +150,12 @@ function Explorer({ active = true }: { active?: boolean }) {
   const loadEpoch = useRef(0);
   const renameOwner = useRef<symbol | null>(null);
   const renamingTree = useRef(false);
+  const expansionEpoch = useRef(0);
+  const [expanding, setExpanding] = useState(false);
+  const cancelExpansion = () => {
+    expansionEpoch.current++;
+    setExpanding(false);
+  };
   const cancelArm = useRef<(() => void) | null>(null);
   const suppressClick = useRef(false);
   const [context, setContext] = useState<{ x: number; y: number } | null>(null);
@@ -151,12 +195,14 @@ function Explorer({ active = true }: { active?: boolean }) {
           notice:
             "Directory display capped at 10,000 entries. Use Quick open to narrow results.",
         });
-      return true;
+      return r.entries;
     },
     [project?.id],
   );
   useEffect(() => {
     const epoch = ++loadEpoch.current;
+    expansionEpoch.current++;
+    setExpanding(false);
     renameOwner.current = null;
     renamingTree.current = false;
     pending.current = false;
@@ -209,6 +255,7 @@ function Explorer({ active = true }: { active?: boolean }) {
     window.addEventListener("workspace-refresh", refresh);
     return () => {
       loadEpoch.current++;
+      expansionEpoch.current++;
       renameOwner.current = null;
       window.removeEventListener("workspace-refresh", refresh);
     };
@@ -358,7 +405,9 @@ function Explorer({ active = true }: { active?: boolean }) {
     }
   }
   async function create(directory: boolean) {
-    if (!project) return;
+    if (!project || pending.current) return;
+    const scope = project.id;
+    const destination = parent;
     const result = { entries: [] as Entry[] };
     const name = await ask({
       returnFocus: document.querySelector<HTMLElement>(
@@ -370,25 +419,55 @@ function Explorer({ active = true }: { active?: boolean }) {
       input: "",
       choices: ["Create"],
       submit: async (name) => {
-        result.entries = (
-          await call(
-            { type: "create", scope: project.id, parent, name, directory },
-            "entries",
-          )
-        ).entries;
+        if (useApp.getState().project?.id !== scope)
+          throw new Error(
+            "The project changed. Create the item in the current project.",
+          );
+        if (pending.current)
+          throw new Error(
+            "Another file operation is in progress. Try Create again when it finishes.",
+          );
+        pending.current = true;
+        loadEpoch.current++;
+        try {
+          result.entries = (
+            await call(
+              { type: "create", scope, parent: destination, name, directory },
+              "entries",
+            )
+          ).entries;
+        } finally {
+          if (useApp.getState().project?.id === scope) {
+            loadEpoch.current++;
+            pending.current = false;
+          }
+        }
       },
     });
+    if (useApp.getState().project?.id !== scope) return;
     if (!name) {
       focusTree();
       return;
     }
-    setChildren((old) => ({ ...old, [parent ?? "root"]: result.entries }));
-    if (parent) setExpanded((old) => new Set(old).add(parent));
-    const created = result.entries.find((entry) => entry.name === name);
+    childrenRef.current = {
+      ...childrenRef.current,
+      [destination ?? "root"]: result.entries,
+    };
+    setChildren(childrenRef.current);
+    if (destination) setExpanded((old) => new Set(old).add(destination));
+    const created = result.entries.find(
+      (entry) => entry.name.normalize("NFC") === name.normalize("NFC"),
+    );
     if (created) {
       setSelected(created);
+      revealScroll.current = true;
+      setRevealId(created.id);
       if (!directory) await loadDocument(created.id);
     }
+    notice(
+      `${directory ? "Folder" : "File"} created: ${created?.path ?? name}`,
+    );
+    window.dispatchEvent(new Event("workspace-refresh"));
   }
   async function closeAffected(entry: Entry) {
     return project ? closeAffectedEntry(project.id, entry) : false;
@@ -416,13 +495,11 @@ function Explorer({ active = true }: { active?: boolean }) {
       if (!choice) return;
       target =
         directories.find((r) => r.entry.path === choice)?.entry.id ?? null;
-      if (selectedEntries.length > 1) {
-        await moveEntries(
-          selectedEntries,
-          entries.find((entry) => entry.id === target) ?? null,
-        );
-        return;
-      }
+      await moveEntries(
+        selectedEntries,
+        entries.find((entry) => entry.id === target) ?? null,
+      );
+      return;
     } else {
       const found = Object.entries(children).find(([, entries]) =>
         entries.some((e) => e.id === selected.id),
@@ -469,6 +546,7 @@ function Explorer({ active = true }: { active?: boolean }) {
       const reopen = isOpenFile(selected.id);
       if (!(await closeAffected(selected)) || !current()) return;
       cancelReveal();
+      cancelExpansion();
       renamingTree.current = true;
       loadEpoch.current++;
       const cached = childrenRef.current;
@@ -621,21 +699,16 @@ function Explorer({ active = true }: { active?: boolean }) {
       throw new Error("A folder cannot be moved inside itself.");
     pending.current = true;
     const completed: Entry[] = [];
+    const movedEntries: Entry[] = [];
+    const selectionTicket = userSelection.current;
     try {
       // Check every collision before closing editors or moving the first item.
       const { entries: existing } = await call(
         { type: "list", scope, parent },
         "entries",
       );
-      const names = new Set(existing.map((entry) => entry.name));
-      for (const target of targets) {
-        if (names.has(target.name))
-          throw {
-            code: "alreadyExists",
-            message: `“${destination ? destination.path + separator : ""}${target.name}” already exists in the destination folder. Choose another folder.`,
-          };
-        names.add(target.name);
-      }
+      const conflict = await chooseMoveConflict(targets, existing);
+      if (conflict === null || useApp.getState().project?.id !== scope) return;
       await settleModelLoads();
       const open = new Set(
         targets
@@ -644,21 +717,48 @@ function Explorer({ active = true }: { active?: boolean }) {
       );
       for (const target of targets)
         if (!(await closeAffectedEntry(scope, target))) return;
+      if (conflict === "replace")
+        for (const entry of existing.filter((entry) =>
+          targets.some((source) => source.name === entry.name),
+        ))
+          if (!(await closeAffectedEntry(scope, entry))) return;
+      const knownIds = new Set(existing.map((entry) => entry.id));
       for (const target of targets) {
         if (useApp.getState().project?.id !== scope) return;
         const result = await call(
-          { type: "moveEntry", scope, entry: target.id, parent },
+          {
+            type: "moveEntry",
+            scope,
+            entry: target.id,
+            parent,
+            ...(conflict === "reject" ? {} : { conflict }),
+          },
           "entries",
         );
         completed.push(target);
         pruneEntries([target]);
-        const moved = result.entries.find(
-          (entry) => entry.name === target.name,
+        const moved = result.entries.find((entry) =>
+          conflict === "keepBoth"
+            ? !knownIds.has(entry.id)
+            : entry.name === target.name,
         );
+        for (const entry of result.entries) knownIds.add(entry.id);
+        if (moved) movedEntries.push(moved);
         if (open.has(target.id) && target.kind === "file" && moved)
           await loadDocument(moved.id);
       }
       if (destination) setExpanded((old) => new Set(old).add(destination.id));
+      if (selectionTicket === userSelection.current && movedEntries.length) {
+        const next = {
+          ids: new Set(movedEntries.map((entry) => entry.id)),
+          anchor: movedEntries[0].id,
+        };
+        selectionRef.current = next;
+        setSelection(next);
+        setPrimary(movedEntries.at(-1)!);
+        revealScroll.current = true;
+        setRevealId(movedEntries.at(-1)!.id);
+      }
       notice(
         `${completed.length} item${completed.length === 1 ? "" : "s"} moved.`,
       );
@@ -866,24 +966,30 @@ function Explorer({ active = true }: { active?: boolean }) {
               { type: "list", scope, parent },
               "entries",
             );
-            for (const entry of selectionRoots(preview.entries))
-              if (
-                existing.entries.some(
-                  (item) => item.name === entry.name && item.id !== entry.id,
-                )
-              )
-                throw {
-                  code: "alreadyExists",
-                  message: `“${entry.name}” already exists in the destination folder. Choose another folder.`,
-                };
+            const sources = selectionRoots(preview.entries);
+            const conflict = await chooseMoveConflict(
+              sources,
+              existing.entries,
+            );
+            if (conflict === null || useApp.getState().project?.id !== scope)
+              return;
             for (const entry of selectionRoots(preview.entries))
               if (!(await closeAffectedEntry(scope, entry))) return;
+            if (conflict === "replace")
+              for (const entry of existing.entries.filter((entry) =>
+                sources.some(
+                  (source) =>
+                    source.name === entry.name && source.id !== entry.id,
+                ),
+              ))
+                if (!(await closeAffectedEntry(scope, entry))) return;
             const result = await call(
               {
                 type: "moveDroppedFiles",
                 scope,
                 offer: detail.offer!,
                 parent: destination?.id ?? null,
+                ...(conflict === "reject" ? {} : { conflict }),
               },
               "fileDrop",
             );
@@ -931,17 +1037,94 @@ function Explorer({ active = true }: { active?: boolean }) {
     window.dispatchEvent(new Event("workspace-refresh"));
     useApp.getState().set({ bottom: "changes" });
   }
+  async function expandFolder(entry: Entry) {
+    cancelExpansion();
+    const ticket = expansionEpoch.current;
+    if ((await load(entry.id)) && ticket === expansionEpoch.current)
+      setExpanded((old) => new Set(old).add(entry.id));
+  }
+  function collapseFolder(entry: Entry) {
+    cancelExpansion();
+    setExpanded((old) => {
+      const next = new Set(old);
+      next.delete(entry.id);
+      return next;
+    });
+  }
   async function toggleFolder(entry: Entry) {
-    if (expandedRef.current.has(entry.id))
-      setExpanded((old) => {
-        const next = new Set(old);
-        next.delete(entry.id);
-        return next;
-      });
-    else {
-      if (await load(entry.id))
-        setExpanded((old) => new Set(old).add(entry.id));
+    if (expandedRef.current.has(entry.id)) collapseFolder(entry);
+    else await expandFolder(entry);
+  }
+  async function expandAll() {
+    if (!project || expanding || renamingTree.current) return;
+    cancelReveal();
+    const ticket = ++expansionEpoch.current,
+      epoch = loadEpoch.current;
+    const current = () =>
+      ticket === expansionEpoch.current &&
+      epoch === loadEpoch.current &&
+      useApp.getState().project?.id === project.id;
+    setExpanding(true);
+    let firstError: unknown;
+    let limited = false;
+    try {
+      const roots = childrenRef.current.root ?? (await load(null));
+      if (!roots || !current()) return;
+      // Depth-first iterators avoid a growing breadth-first queue in wide trees.
+      // Match the native saved-view bound; never create an unpersistable layout.
+      const stack = [roots[Symbol.iterator]()];
+      const visited = new Set<string>();
+      while (stack.length && current()) {
+        const next = stack.at(-1)!.next();
+        if (next.done) {
+          stack.pop();
+          continue;
+        }
+        const entry = next.value;
+        if (entry.kind !== "directory" || visited.has(entry.id)) continue;
+        visited.add(entry.id);
+        if (
+          !expandedRef.current.has(entry.id) &&
+          expandedRef.current.size >= 512
+        ) {
+          limited = true;
+          break;
+        }
+        try {
+          const entries =
+            childrenRef.current[entry.id] ?? (await load(entry.id));
+          if (!entries || !current()) return;
+          if (!expandedRef.current.has(entry.id))
+            setExpanded((old) => new Set(old).add(entry.id));
+          stack.push(entries[Symbol.iterator]());
+        } catch (error) {
+          if (!current()) return;
+          firstError ??= error;
+        }
+        // Cached branches can otherwise run synchronously. Yield so Collapse all,
+        // typing, dragging and project switches remain responsive during a walk.
+        if (visited.size % 16 === 0)
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      if (!current()) return;
+      if (limited)
+        notice(
+          "Expanded up to the saved-view limit of 512 folders. Collapse some folders before expanding more.",
+        );
+      else if (firstError)
+        reportError(firstError, {
+          prefix: "Some folders could not be expanded. ",
+        });
+    } catch (error) {
+      if (current()) reportError(error);
+    } finally {
+      if (ticket === expansionEpoch.current) setExpanding(false);
     }
+  }
+  function collapseAll() {
+    cancelExpansion();
+    cancelReveal();
+    setExpanded(new Set());
   }
   useEffect(() => {
     if (context) void filePaste.refresh();
@@ -1155,6 +1338,25 @@ function Explorer({ active = true }: { active?: boolean }) {
         <span className="header-spacer" />
         <button
           className="explorer-refresh"
+          aria-label="Expand all folders"
+          title="Expand all folders"
+          disabled={!project || expanding}
+          aria-busy={expanding}
+          onClick={() => void expandAll()}
+        >
+          <ChevronsUpDown size={14} />
+        </button>
+        <button
+          className="explorer-refresh"
+          aria-label="Collapse all folders"
+          title="Collapse all folders"
+          disabled={!project || (!expanded.size && !expanding)}
+          onClick={collapseAll}
+        >
+          <ChevronsDownUp size={14} />
+        </button>
+        <button
+          className="explorer-refresh"
           aria-label="Reveal active file in Explorer"
           title={
             editorEntry
@@ -1244,17 +1446,8 @@ function Explorer({ active = true }: { active?: boolean }) {
           level: (r) => r.depth + 1,
           expanded: (r) =>
             r.entry.kind === "directory" ? expanded.has(r.entry.id) : undefined,
-          expand: (r) =>
-            void perform(async () => {
-              if (await load(r.entry.id))
-                setExpanded((old) => new Set(old).add(r.entry.id));
-            }),
-          collapse: (r) =>
-            setExpanded((old) => {
-              const next = new Set(old);
-              next.delete(r.entry.id);
-              return next;
-            }),
+          expand: (r) => void perform(() => expandFolder(r.entry)),
+          collapse: (r) => collapseFolder(r.entry),
           parent: (index) => {
             for (let i = index - 1; i >= 0; i--)
               if (rows[i].depth < rows[index].depth) return i;
@@ -1281,6 +1474,7 @@ function Explorer({ active = true }: { active?: boolean }) {
           <span
             className={`tree-label ${dropTarget === entry.id ? "drop-target" : ""}`}
             data-file-entry={entry.id}
+            data-search-query={entry.path}
             data-file-kind={entry.kind}
             data-git-status={decorations.get(entry.id)?.status}
             onPointerDown={(event) => {

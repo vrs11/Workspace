@@ -4,6 +4,7 @@ import {
   normalizeShortcut,
 } from "../../src/shared/keymap";
 import { useApp } from "../../src/shared/state/store";
+import { registerSelectionReader } from "../../src/shared/selection";
 
 let dispose: () => void;
 let commands: string[];
@@ -53,6 +54,27 @@ it("opens quick files after two short Shift taps while preserving each initial p
   expect(commands).toEqual(["app.quickOpen"]);
   key("keyup");
   expect(commands).toHaveLength(1);
+});
+it("reads the current selection at gesture completion before the picker takes focus", () => {
+  let selection = "previous.ts";
+  const stop = registerSelectionReader(() => selection);
+  const receive = (event: Event) => {
+    selection = ""; // Opening the picker moves focus away from its renderer.
+    expect(
+      (event as CustomEvent & { selectionQuery: string }).selectionQuery,
+    ).toBe("selected.ts");
+  };
+  window.addEventListener("workspace-command", receive);
+  try {
+    key("keydown");
+    selection = "selected.ts";
+    key("keyup");
+    tap();
+    expect(commands).toEqual(["app.quickOpen"]);
+  } finally {
+    stop();
+    window.removeEventListener("workspace-command", receive);
+  }
 });
 it("does not open after holds, repeats, timed-out taps, typing or selection shortcuts", () => {
   key("keydown");
@@ -128,4 +150,19 @@ it("works from terminal selection, yields inside modals and respects live keymap
   tap();
   tap();
   expect(commands).toHaveLength(2);
+});
+it.each([
+  "explorer",
+  "git-panel",
+  "terminal-panel",
+  "output-panel",
+  "document-preview-content",
+])("opens from %s with real modifier flags and either Shift key", (panel) => {
+  document.body.innerHTML = `<section class="${panel}" tabindex="0"></section>`;
+  document.querySelector<HTMLElement>("section")!.focus();
+  for (const code of ["ShiftLeft", "ShiftRight"]) {
+    key("keydown", "Shift", { code, shiftKey: true });
+    key("keyup", "Shift", { code, shiftKey: false });
+  }
+  expect(commands).toEqual(["app.quickOpen"]);
 });

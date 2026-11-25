@@ -1,3 +1,4 @@
+import { editorModulePath } from "./editorModule";
 import { $, browser, expect } from "@wdio/globals";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -361,11 +362,7 @@ it("copies files through the system clipboard, drags to a real browser, retains 
     ).waitForDisplayed();
     await $('[data-git-kind="working"][title="sections.txt"]').click();
     await $('[aria-label="Next change"]').waitForEnabled();
-    const monacoAsset =
-      "/assets/" +
-      readdirSync("dist-desktop-test/assets").find((name) =>
-        /^monaco-[\w-]+\.js$/.test(name),
-      )!;
+    const monacoAsset = editorModulePath();
     await browser.execute(async (path) => {
       (window as unknown as { __interopMonaco: unknown }).__interopMonaco = (
         await import(path)

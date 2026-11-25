@@ -7,3 +7,8 @@ commands.allow = ["dispatch"]
 identifier = "allow-subscribe"
 description = "Project scoped bounded native streams."
 commands.allow = ["subscribe"]
+
+[[permission]]
+identifier = "allow-terminal-io"
+description = "Binary terminal transport; shares window, scope, trust and attachment validation with dispatch."
+commands.allow = ["terminal_read", "terminal_write"]

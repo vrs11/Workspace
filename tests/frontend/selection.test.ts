@@ -46,3 +46,23 @@ it("reads lazy editor/terminal selections on demand, bounds UTF-8 and unregister
   stopFirst();
   stopNext();
 });
+it.each(["explorer", "git-panel"])(
+  "searches a selected %s row through its active descendant",
+  (panel) => {
+    document.body.innerHTML = `<section class="${panel}"><div tabindex="0" aria-activedescendant="file-row"><div id="file-row" role="treeitem"><span data-search-query="src/hello.ts">M hello.ts Stage</span></div></div></section>`;
+    document.querySelector<HTMLElement>("[tabindex]")!.focus();
+    expect(selectedFileQuery()).toBe("src/hello.ts");
+  },
+);
+it("prefers the focused terminal/editor selection to an old browser range", () => {
+  document.body.innerHTML = "<p>stale.ts</p>";
+  const range = document.createRange();
+  range.selectNodeContents(document.querySelector("p")!);
+  window.getSelection()!.addRange(range);
+  const stop = registerSelectionReader(() => "actual.ts");
+  try {
+    expect(selectedFileQuery()).toBe("actual.ts");
+  } finally {
+    stop();
+  }
+});

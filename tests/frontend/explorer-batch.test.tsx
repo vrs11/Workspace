@@ -359,6 +359,62 @@ it("moves a multi-selection through native drop targeting and preflights name co
   );
   expect(loadDocument).not.toHaveBeenCalled();
 });
+it.each([null, "Keep both", "Replace"])(
+  "resolves a move collision with %s before closing editors or moving anything",
+  async (choice) => {
+    await mount();
+    const original = vi.mocked(call).getMockImplementation()!;
+    const existing = { ...entries[0], id: "existing", path: "dest/a.txt" };
+    vi.mocked(call).mockImplementation(async (request, type) => {
+      if (request.type === "list" && request.parent === "dest")
+        return {
+          type: "entries",
+          entries: [existing],
+          truncated: false,
+        } as never;
+      return original(request, type);
+    });
+    vi.mocked(ask).mockResolvedValueOnce(choice);
+    await act(async () =>
+      window.dispatchEvent(
+        new CustomEvent("workspace-file-drop", {
+          detail: {
+            target: document.querySelector('[data-file-entry="dest"]'),
+            drag: { scope: "p", entries: [entries[0]] },
+            offer: null,
+            folder: null,
+          },
+        }),
+      ),
+    );
+    expect(ask).toHaveBeenCalledWith(
+      expect.objectContaining({ choices: ["Keep both", "Replace"] }),
+    );
+    if (choice === null) {
+      expect(order).toEqual([]);
+      expect(call).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "moveEntry" }),
+        "entries",
+      );
+    } else {
+      expect(order).toEqual(
+        choice === "Replace"
+          ? ["close:a", "close:existing", "move:a"]
+          : ["close:a", "move:a"],
+      );
+      expect(call).toHaveBeenCalledWith(
+        {
+          type: "moveEntry",
+          scope: "p",
+          entry: "a",
+          parent: "dest",
+          conflict: choice === "Replace" ? "replace" : "keepBoth",
+        },
+        "entries",
+      );
+    }
+  },
+);
 it("moves an external OS offer into the hovered Explorer folder after dirty-file decisions", async () => {
   await mount();
   const original = vi.mocked(call).getMockImplementation()!;
@@ -407,6 +463,68 @@ it("moves an external OS offer into the hovered Explorer folder after dirty-file
     "fileDrop",
   );
 });
+it.each([null, "Keep both", "Replace"])(
+  "offers %s for an external drop collision before consuming the offer",
+  async (choice) => {
+    await mount();
+    const original = vi.mocked(call).getMockImplementation()!;
+    const incoming = { ...entries[0], id: "outside", path: "/outside/a" };
+    const existing = { ...entries[0], id: "existing", path: "dest/a" };
+    vi.mocked(call).mockImplementation(async (request, type) => {
+      if (request.type === "inspectDroppedMove")
+        return {
+          type: "entries",
+          entries: [incoming],
+          truncated: false,
+        } as never;
+      if (request.type === "list" && request.parent === "dest")
+        return {
+          type: "entries",
+          entries: [existing],
+          truncated: false,
+        } as never;
+      if (request.type === "moveDroppedFiles") {
+        order.push("incoming");
+        return { type: "fileDrop", entries: [], errors: [] } as never;
+      }
+      return original(request, type);
+    });
+    vi.mocked(ask).mockResolvedValueOnce(choice);
+    await act(async () =>
+      window.dispatchEvent(
+        new CustomEvent("workspace-file-drop", {
+          detail: {
+            target: document.querySelector('[data-file-entry="dest"]'),
+            drag: null,
+            offer: "os-offer",
+            folder: null,
+          },
+        }),
+      ),
+    );
+    expect(ask).toHaveBeenCalledWith(
+      expect.objectContaining({ choices: ["Keep both", "Replace"] }),
+    );
+    expect(order).toEqual(
+      choice === null
+        ? []
+        : choice === "Replace"
+          ? ["close:outside", "close:existing", "incoming"]
+          : ["close:outside", "incoming"],
+    );
+    if (choice !== null)
+      expect(call).toHaveBeenCalledWith(
+        {
+          type: "moveDroppedFiles",
+          scope: "p",
+          parent: "dest",
+          offer: "os-offer",
+          conflict: choice === "Replace" ? "replace" : "keepBoth",
+        },
+        "fileDrop",
+      );
+  },
+);
 
 it("freezes the pressed drag selection before later selection updates", async () => {
   await mount();

@@ -1,6 +1,7 @@
+import { editorModulePath } from "./editorModule";
 import { readPng } from "./png";
 import { $, browser, expect } from "@wdio/globals";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type * as Monaco from "monaco-editor";
 const mod =
@@ -38,7 +39,16 @@ async function key(
   );
 }
 async function open(file: string) {
-  await $(`.tree-label[title="${file}"]`).doubleClick();
+  // The embedded driver emits individual clicks without a native dblclick.
+  await browser.execute((file) => {
+    const label = [
+      ...document.querySelectorAll<HTMLElement>(".tree-label"),
+    ].find((node) => node.title === file);
+    if (!label) throw new Error(`Missing fixture: ${file}`);
+    label
+      .closest('[role="treeitem"]')!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+  }, file);
 }
 async function setBinding(id: string, value: string) {
   await $('input[aria-label="Search keyboard shortcuts"]').setValue(id);
@@ -79,11 +89,7 @@ describe("syntax, real media and configurable keymap", () => {
           (await $('select[aria-label="Language mode"]').getValue()) ===
           language,
       );
-      const path =
-        "/assets/" +
-        readdirSync("dist-desktop-test/assets").find((name) =>
-          /^monaco-[\w-]+\.js$/.test(name),
-        )!;
+      const path = editorModulePath();
       await browser.execute(async (path) => {
         const monaco = (await import(path)).monaco as typeof Monaco;
         (window as unknown as { featureMonaco: typeof Monaco }).featureMonaco =

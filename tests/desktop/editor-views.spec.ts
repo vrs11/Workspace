@@ -215,12 +215,27 @@ describe("editor annotations, wrapping and document rendering", () => {
             1,
             win.viewsModel.getLineMaxColumn(1),
           ),
-          text: "# Live heading",
+          text: "# Live heading\n\n## Second heading",
         },
       ]);
       win.viewsEditor.pushUndoStop();
     });
     await previewHeading("Live heading");
+    const headingSpacing = await browser.execute(() => {
+      const root = document.querySelector(
+        ".document-preview-content",
+      )!.shadowRoot!;
+      return {
+        first: parseFloat(
+          getComputedStyle(root.querySelector("h1")!).marginTop,
+        ),
+        later: parseFloat(
+          getComputedStyle(root.querySelector("h2")!).marginTop,
+        ),
+      };
+    });
+    expect(headingSpacing.first).toBe(0);
+    expect(headingSpacing.later).toBeGreaterThan(0);
     await $('button[aria-label="Rendered"]').click();
     await previewHeading("Live heading");
     expect(

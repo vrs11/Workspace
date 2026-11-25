@@ -29,11 +29,13 @@ pub mod search;
 pub mod security;
 pub mod storage;
 pub mod terminal;
+mod terminal_ipc;
 pub mod updates;
 mod windows;
 #[cfg(windows)]
 pub mod windows_fs;
 pub mod workspace;
+mod workspace_jobs;
 
 use dto::*;
 use error::{AppError, Result};
@@ -462,6 +464,7 @@ impl Host {
             &request,
             Request::Settings { .. }
                 | Request::EditorOptions { .. }
+                | Request::QuickOpenOptions { .. }
                 | Request::Trust { .. }
                 | Request::OpenProject { .. }
                 | Request::RelocateProject { .. }
@@ -527,14 +530,10 @@ impl Host {
                         "Save or discard unsaved buffers before switching projects",
                     ));
                 }
-                if self
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|w| w.activity.load(Ordering::SeqCst) != 0)
-                {
+                if self.workspace.as_ref().is_some_and(|w| w.operations_busy()) {
                     return Err(AppError::new(
                         "workspaceBusy",
-                        "An application update is in progress",
+                        "Wait for the active workspace operation before switching projects",
                     ));
                 }
                 if !self.terminals.is_empty() {
@@ -577,11 +576,7 @@ impl Host {
                         AppError::new("scope", "Choose a recorded project to relocate")
                     })?;
                 let same = self.workspace.as_ref().is_some_and(|w| w.project.id == id);
-                if self
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|w| w.activity.load(Ordering::SeqCst) != 0)
-                {
+                if self.workspace.as_ref().is_some_and(|w| w.operations_busy()) {
                     return Err(AppError::new(
                         "workspaceBusy",
                         "Wait for the active project operation before locating a folder",
@@ -667,6 +662,16 @@ impl Host {
                 }
                 if let Some(value) = line_numbers {
                     settings.editor_line_numbers = value;
+                }
+                self.handle_inner(Request::Settings { settings }, bus, cancel)
+            }
+            Request::QuickOpenOptions { regex, ignored } => {
+                let mut settings = self.settings.clone();
+                if let Some(value) = regex {
+                    settings.quick_open_regex = value;
+                }
+                if let Some(value) = ignored {
+                    settings.quick_open_ignored = value;
                 }
                 self.handle_inner(Request::Settings { settings }, bus, cancel)
             }
@@ -758,6 +763,7 @@ impl Host {
             | Request::PasteFiles { .. }
             | Request::StartFileDrag { .. }
             | Request::OpenDroppedFiles { .. }
+            | Request::DroppedFilePaths { .. }
             | Request::MoveDroppedFiles { .. }
             | Request::InspectDroppedMove { .. } => Err(AppError::new(
                 "scope",
@@ -963,9 +969,16 @@ impl Host {
                 scope,
                 entry,
                 parent,
-            } => self
-                .project(&scope, true, true)?
-                .move_entry(&entry, parent.as_deref()),
+                conflict,
+            } => {
+                let storage = self.storage.clone();
+                self.project(&scope, true, true)?.move_entry_with_conflict(
+                    &entry,
+                    parent.as_deref(),
+                    conflict.unwrap_or_default(),
+                    &storage,
+                )
+            }
             Request::Rename {
                 scope,
                 entry,
@@ -1023,10 +1036,14 @@ impl Host {
             } => self
                 .project(&scope, false, false)?
                 .release_views(&diffs, &previews),
-            Request::GitStatus { scope, repository } => {
+            request if workspace_jobs::git_scope(&request).is_some() => {
+                let scope = workspace_jobs::git_scope(&request)
+                    .expect("Git scope")
+                    .to_owned();
+                let mutation = workspace_jobs::git_mutation(&request);
                 let exe = self.tool("git")?;
-                self.project(&scope, true, false)?
-                    .git_status(&exe, repository.as_deref())
+                let w = self.project(&scope, true, mutation)?;
+                workspace_jobs::execute_git(w, &exe, request, bus)
             }
             Request::GitDecorations { scope, entries } => {
                 let exe = self.tool("git")?;
@@ -1038,136 +1055,6 @@ impl Host {
                 self.project(&scope, true, false)?
                     .blame_read(&exe, &entry, text)?
                     .read()
-            }
-            Request::GitDiff {
-                scope,
-                entry,
-                staged,
-            } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, false)?
-                    .git_diff(&exe, &entry, staged)
-            }
-            Request::GitStage {
-                scope,
-                entry,
-                unstage,
-            } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, true)?
-                    .git_stage(&exe, &entry, unstage)
-            }
-            Request::GitHunk {
-                scope,
-                diff,
-                hunk,
-                unstage,
-            } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, true)?
-                    .git_hunk(&exe, &diff, hunk, unstage)
-            }
-            Request::GitCommit {
-                scope,
-                message,
-                reviewed,
-            } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, true)?
-                    .git_commit(&exe, &message, &reviewed)
-            }
-            Request::GitNetwork { scope, operation } => {
-                let exe = self.tool("git")?;
-                let w = self.project(&scope, true, true)?;
-                if operation == "pull" && w.dirty() {
-                    return Err(AppError::conflict("Save or discard buffers before pull"));
-                }
-                let session = credentials::CredentialSession::new(
-                    scope,
-                    bus.clone(),
-                    bus.credentials.clone(),
-                )?;
-                w.git_network_auth(&exe, &operation, &session.environment)
-            }
-            Request::GitPublish { scope, remote } => {
-                let exe = self.tool("git")?;
-                let w = self.project(&scope, true, true)?;
-                let session = credentials::CredentialSession::new(
-                    scope,
-                    bus.clone(),
-                    bus.credentials.clone(),
-                )?;
-                w.git_publish(&exe, &remote, &session.environment)
-            }
-            Request::GitShow { scope, commit } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, false)?.git_show(&exe, &commit)
-            }
-            Request::GitList {
-                scope,
-                kind,
-                offset,
-            } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, false)?
-                    .git_list(&exe, &kind, offset)
-            }
-            Request::GitBranch {
-                scope,
-                name,
-                create,
-            } => {
-                let exe = self.tool("git")?;
-                let w = self.project(&scope, true, true)?;
-                if w.dirty() {
-                    return Err(AppError::conflict(
-                        "Save or discard buffers before switching branches",
-                    ));
-                }
-                w.git_branch(&exe, &name, create)
-            }
-            Request::GitStash {
-                scope,
-                operation,
-                id,
-                message,
-            } => {
-                let exe = self.tool("git")?;
-                let w = self.project(&scope, true, true)?;
-                if w.dirty() {
-                    return Err(AppError::conflict(
-                        "Save/discard buffers before stash operations",
-                    ));
-                }
-                w.git_stash(&exe, &operation, id.as_deref(), message.as_deref())
-            }
-            Request::GitResolve {
-                scope,
-                entry,
-                reviewed,
-            } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, true)?
-                    .git_resolve(&exe, &entry, &reviewed)
-            }
-            Request::GitRevisionFiles { scope, commit } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, false)?
-                    .git_revision_files(&exe, &commit)
-            }
-            Request::GitRevisionDiff {
-                scope,
-                commit,
-                entry,
-            } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, false)?
-                    .git_revision_diff(&exe, &commit, &entry)
-            }
-            Request::GitConflict { scope, entry } => {
-                let exe = self.tool("git")?;
-                self.project(&scope, true, false)?
-                    .git_conflict(&exe, &entry)
             }
             Request::TerminalOpen { .. }
             | Request::TerminalList { .. }
@@ -1616,15 +1503,25 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
             scope,
             offer,
             parent,
+            conflict,
         } => {
             let paths = state.files.take(&offer)?;
             let host = state.host.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let job = host
-                    .lock()
-                    .map_err(|_| AppError::new("internal", "Workspace unavailable"))?
-                    .project(&scope, true, true)?
-                    .prepare_dropped_move(&paths, parent.as_deref())?;
+                let job = {
+                    let mut current = host
+                        .lock()
+                        .map_err(|_| AppError::new("internal", "Workspace unavailable"))?;
+                    let storage = current.storage.clone();
+                    current
+                        .project(&scope, true, true)?
+                        .prepare_dropped_move_with_conflict(
+                            &paths,
+                            parent.as_deref(),
+                            conflict.unwrap_or_default(),
+                            Some(&storage),
+                        )?
+                };
                 let result = job.execute();
                 let response = host
                     .lock()
@@ -1684,6 +1581,16 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
         }
         Request::StartFileDrag { scope, entries } => {
             file_transfer::start_drag(window, scope, entries).await
+        }
+        Request::DroppedFilePaths { scope, offer } => {
+            state
+                .host
+                .lock()
+                .map_err(|_| AppError::new("internal", "Workspace unavailable"))?
+                .project(&scope, false, false)?;
+            Ok(Response::Text {
+                text: state.files.path_text(&offer)?,
+            })
         }
         Request::OpenDroppedFiles { scope, offer } => {
             let paths = state.files.take(&offer)?;
@@ -1752,10 +1659,10 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
             if !h.terminals.is_empty()
                 || h.workspace
                     .as_ref()
-                    .is_some_and(|w| w.dirty() || w.activity.load(Ordering::SeqCst) != 0)
+                    .is_some_and(|w| w.dirty() || w.operations_busy())
             {
                 return Err(AppError::conflict(
-                    "Resolve unsaved files and terminals before quitting",
+                    "Resolve unsaved files, terminals and active Git operations before quitting",
                 ));
             }
             state.closing.store(true, Ordering::SeqCst);
@@ -1796,116 +1703,7 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
         | Request::TerminalRead { .. }
         | Request::TerminalWrite { .. }
         | Request::TerminalResize { .. }
-        | Request::TerminalClose { .. }) => {
-            let context = state.terminal_context.clone();
-            let preferences = state.preferences.clone();
-            let closing = state.closing.clone();
-            let terminals = state.terminals.clone();
-            let maintenance = state.maintenance.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let context = context
-                    .read()
-                    .map_err(|_| AppError::new("internal", "Workspace unavailable"))?;
-                let scope = match &request {
-                    Request::TerminalOpen { scope, .. }
-                    | Request::TerminalList { scope }
-                    | Request::TerminalAttach { scope, .. }
-                    | Request::TerminalRead { scope, .. }
-                    | Request::TerminalWrite { scope, .. }
-                    | Request::TerminalResize { scope, .. }
-                    | Request::TerminalClose { scope, .. } => scope,
-                    _ => unreachable!(),
-                };
-                if closing.load(Ordering::SeqCst) {
-                    return Err(AppError::new(
-                        "unauthorized",
-                        "This workspace window is closed",
-                    ));
-                }
-                let project = context
-                    .0
-                    .as_ref()
-                    .filter(|p| p.id == *scope)
-                    .ok_or_else(|| AppError::new("scope", "Terminal workspace changed"))?;
-                if matches!(
-                    request,
-                    Request::TerminalOpen { .. } | Request::TerminalWrite { .. }
-                ) && maintenance.load(Ordering::SeqCst)
-                {
-                    return Err(AppError::new(
-                        "workspaceBusy",
-                        "An application update is in progress",
-                    ));
-                }
-                if matches!(
-                    request,
-                    Request::TerminalOpen { .. } | Request::TerminalWrite { .. }
-                ) {
-                    if !project.trusted {
-                        return Err(AppError::new(
-                            "untrusted",
-                            "Trust this folder before using terminal input",
-                        ));
-                    }
-                    if security::project_identity(project)? != *scope {
-                        return Err(AppError::new("scope", "Workspace identity changed"));
-                    }
-                }
-                match request {
-                    Request::TerminalOpen { scope, cols, rows } => {
-                        let (info, token) = terminals.open(
-                            &scope,
-                            Path::new(&project.root),
-                            cols,
-                            rows,
-                            &preferences.snapshot()?.settings,
-                        )?;
-                        Ok(Response::Terminal { info, token })
-                    }
-                    Request::TerminalList { scope } => Ok(Response::Terminals {
-                        terminals: terminals.list(&scope)?,
-                    }),
-                    Request::TerminalAttach { scope, id } => {
-                        let (info, token) = terminals.attach(&scope, &id)?;
-                        Ok(Response::Terminal { info, token })
-                    }
-                    Request::TerminalRead { scope, id, token } => {
-                        // A long-poll must never delay project/trust changes.
-                        drop(context);
-                        Ok(Response::TerminalData {
-                            chunk: terminals.read(&scope, &id, &token)?,
-                        })
-                    }
-                    Request::TerminalWrite {
-                        scope,
-                        id,
-                        token,
-                        sequence,
-                        data,
-                    } => {
-                        terminals.write(&scope, &id, &token, sequence, data)?;
-                        Ok(Response::Ok)
-                    }
-                    Request::TerminalResize {
-                        scope,
-                        id,
-                        token,
-                        cols,
-                        rows,
-                    } => {
-                        terminals.resize(&scope, &id, &token, cols, rows)?;
-                        Ok(Response::Ok)
-                    }
-                    Request::TerminalClose { scope, id } => {
-                        terminals.close(&scope, &id)?;
-                        Ok(Response::Ok)
-                    }
-                    _ => unreachable!(),
-                }
-            })
-            .await
-            .map_err(|_| AppError::new("internal", "Terminal worker failed"))?
-        }
+        | Request::TerminalClose { .. }) => terminal_ipc::operation(state, request).await,
         Request::UpdateCheck => {
             let (response, update) = updates::check(window.app_handle()).await?;
             *state.update.lock().await = update;
@@ -1930,11 +1728,11 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
                 if !h.terminals.is_empty()
                     || h.workspace
                         .as_ref()
-                        .is_some_and(|w| w.dirty() || w.activity.load(Ordering::SeqCst) != 0)
+                        .is_some_and(|w| w.dirty() || w.operations_busy())
                 {
                     return Err(AppError::new(
                         "workspaceBusy",
-                        "Save/discard all buffers, and close terminals before installing an update",
+                        "Save/discard all buffers, close terminals and finish Git operations before installing an update",
                     ));
                 }
                 window.state::<windows::Windows>().begin_update()?;
@@ -2056,7 +1854,7 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
             );
             Ok(Response::Ok)
         }
-        request => {
+        request @ Request::Search { .. } => {
             if let Request::Search {
                 scope, generation, ..
             } = &request
@@ -2065,11 +1863,27 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
                     .terminal_context
                     .read()
                     .map_err(|_| AppError::new("internal", "Workspace unavailable"))?;
-                if !context.0.as_ref().is_some_and(|p| p.id == *scope) {
+                if !context
+                    .0
+                    .as_ref()
+                    .is_some_and(|project| project.id == *scope)
+                {
                     return Err(AppError::new("scope", "Search workspace changed"));
                 }
                 state.search.store(*generation, Ordering::SeqCst);
             }
+            workspace_jobs::search(
+                state.host.clone(),
+                request,
+                state.bus.clone(),
+                state.search.clone(),
+            )
+            .await
+        }
+        request if workspace_jobs::git_scope(&request).is_some() => {
+            workspace_jobs::git(state.host.clone(), request, state.bus.clone()).await
+        }
+        request => {
             let return_window = matches!(&request, Request::OpenProject { .. });
             let open_path = match &request {
                 Request::OpenProject { path } | Request::RelocateProject { path, .. } => {
@@ -2081,6 +1895,7 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
                 &request,
                 Request::Settings { .. }
                     | Request::EditorOptions { .. }
+                    | Request::QuickOpenOptions { .. }
                     | Request::Trust { .. }
                     | Request::OpenProject { .. }
                     | Request::RelocateProject { .. }
@@ -2202,7 +2017,12 @@ pub fn run() {
                 };
             }
         })
-        .invoke_handler(tauri::generate_handler![dispatch, subscribe])
+        .invoke_handler(tauri::generate_handler![
+            dispatch,
+            subscribe,
+            terminal_ipc::terminal_read,
+            terminal_ipc::terminal_write
+        ])
         .build(tauri::generate_context!())
         .expect("Unable to build native app")
         .run(|app, event| {
@@ -2235,6 +2055,67 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_open_options_persist_partial_updates_and_survive_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let mut host = Host::new(data.clone()).unwrap();
+        host.settings.font_size = 19;
+        host.settings
+            .keybindings
+            .insert("app.save".into(), vec!["Ctrl+S".into()]);
+        let bus = EventBus::new();
+        let cancel = Arc::new(AtomicU32::new(0));
+        for request in [
+            Request::QuickOpenOptions {
+                regex: Some(true),
+                ignored: None,
+            },
+            Request::QuickOpenOptions {
+                regex: None,
+                ignored: Some(true),
+            },
+        ] {
+            host.handle(request, bus.clone(), cancel.clone()).unwrap();
+        }
+        let mut restarted = Host::new(data).unwrap();
+        assert!(restarted.settings.quick_open_regex);
+        assert!(restarted.settings.quick_open_ignored);
+        assert_eq!(restarted.settings.font_size, 19);
+        assert_eq!(restarted.settings.keybindings["app.save"], vec!["Ctrl+S"]);
+        restarted
+            .handle(
+                Request::QuickOpenOptions {
+                    regex: Some(false),
+                    ignored: None,
+                },
+                bus,
+                cancel,
+            )
+            .unwrap();
+        let saved = workspace::load_settings(&restarted.storage).unwrap();
+        assert!(!saved.quick_open_regex);
+        assert!(saved.quick_open_ignored);
+    }
+    #[test]
+    fn existing_settings_default_quick_open_preferences_without_losing_fields() {
+        for version in [1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            let host = Host::new(temp.path().join("data")).unwrap();
+            let mut old = serde_json::to_value(&host.settings).unwrap();
+            let fields = old.as_object_mut().unwrap();
+            fields.remove("quickOpenRegex");
+            fields.remove("quickOpenIgnored");
+            fields.insert("version".into(), version.into());
+            fields.insert("fontSize".into(), 18.into());
+            host.storage.write("settings.json", &old).unwrap();
+            let loaded = workspace::load_settings(&host.storage).unwrap();
+            assert_eq!(loaded.version, 2);
+            assert_eq!(loaded.font_size, 18);
+            assert!(!loaded.quick_open_regex);
+            assert!(!loaded.quick_open_ignored);
+        }
+    }
     #[test]
     fn editor_view_options_patch_preferences_without_replacing_other_fields() {
         let temp = tempfile::tempdir().unwrap();

@@ -60,6 +60,24 @@ body,
 body {
   background: var(--bg);
   color: var(--text);
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* Select document/output text deliberately; dragging pane chrome must never
+   create a browser selection spanning the workspace. WebKit needs the prefix. */
+input,
+textarea,
+[contenteditable="true"],
+pre,
+.document-preview-content,
+.output-panel p,
+.git-output p,
+.notice > span,
+.git-details dd,
+.error-details dd {
+  -webkit-user-select: text;
+  user-select: text;
 }
 button,
 input,
@@ -88,11 +106,15 @@ button:disabled {
   opacity: 0.42;
   cursor: default;
 }
+/* Pane containers can receive focus for navigation without outlining the pane. */
+:where([tabindex]):focus {
+  outline: none;
+}
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
-[tabindex]:focus-visible {
+a[href]:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -1350,6 +1372,10 @@ body
   /* The viewport already clips to this size. Keep output layout and paint
      inside it instead of invalidating the surrounding dock flex tree. */
   contain: size layout paint;
+}
+.terminal-emulator[data-terminal-selecting="true"]
+  .xterm.enable-mouse-events:not(.xterm-cursor-pointer) {
+  cursor: text;
 }
 .terminal-panel .toolbar {
   flex-shrink: 0;

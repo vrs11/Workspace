@@ -1,3 +1,4 @@
+import type { MonacoApi } from "./monaco";
 import type * as Monaco from "monaco-editor";
 import { call } from "../../shared/ipc/client";
 import { useApp } from "../../shared/state/store";
@@ -33,7 +34,7 @@ export function setEditorOption(
 
 export function installGutterMenu(
   editor: Monaco.editor.IStandaloneCodeEditor,
-  monaco: typeof Monaco,
+  monaco: MonacoApi,
   open: (point: { x: number; y: number }) => void,
 ) {
   const container = editor.getContainerDomNode();

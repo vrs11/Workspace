@@ -158,6 +158,63 @@ beforeEach(() => {
     throw Error("Unexpected call: " + request.type);
   });
 });
+
+it("reveals a created folder in the selected parent and rejects an older refresh result", async () => {
+  await mount();
+  fireEvent.click(screen.getByText("src"));
+  const stale = deferred<Response>();
+  const original = vi.mocked(call).getMockImplementation()!;
+  let refreshing = false;
+  const created = entry("src/new folder", "directory");
+  vi.mocked(call).mockImplementation(async (request, type) => {
+    if (request.type === "list" && request.parent === src.id && !refreshing) {
+      refreshing = true;
+      return (await stale.promise) as never;
+    }
+    if (request.type === "create") {
+      expect(request).toEqual({
+        type: "create",
+        scope: "p",
+        parent: src.id,
+        name: "new folder",
+        directory: true,
+      });
+      listings[src.id] = [nested, created, a, b];
+      return {
+        type: "entries",
+        entries: listings[src.id],
+        truncated: false,
+      } as never;
+    }
+    return original(request, type);
+  });
+  act(() => window.dispatchEvent(new Event("workspace-refresh")));
+  await waitFor(() => expect(refreshing).toBe(true));
+  vi.mocked(ask).mockImplementationOnce(async (question) => {
+    await question.submit!("new folder");
+    return "new folder";
+  });
+  await act(async () =>
+    window.dispatchEvent(
+      new CustomEvent("workspace-command", {
+        detail: "explorer.newFolder",
+        cancelable: true,
+      }),
+    ),
+  );
+  await screen.findByText("new folder");
+  await act(async () =>
+    stale.resolve({
+      type: "entries",
+      entries: [nested, a, b],
+      truncated: false,
+    }),
+  );
+  expect(screen.getByText("new folder")).toBeInTheDocument();
+  expect(selected()).toContain("new folder");
+  expect(scrollToIndex).toHaveBeenCalled();
+  expect(loadDocument).not.toHaveBeenCalled();
+});
 afterEach(cleanup);
 async function mount() {
   render(<Explorer />);
@@ -428,4 +485,163 @@ it("preserves unrelated expanded folders and reports a descendant refresh failur
   expect(
     vi.mocked(call).mock.calls.filter(([request]) => request.type === "rename"),
   ).toHaveLength(1);
+});
+
+it("collapses all folders immediately, preserves selection, and expands cached and previously unloaded descendants", async () => {
+  const deep = entry("unopened/deep", "directory"),
+    leaf = entry("unopened/deep/leaf.txt");
+  listings[unopened.id] = [deep];
+  listings[deep.id] = [leaf];
+  // Native symlinks must remain leaves even when the target is a directory.
+  const link = entry("directory-link", "link");
+  listings.root.push(link);
+  await mount();
+  fireEvent.click(screen.getByText("a.txt"));
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all folders" }));
+  expect(expanded()).toEqual(new Set());
+  expect(screen.queryByText("a.txt")).toBeNull();
+  expect(screen.queryByText("child.txt")).toBeNull();
+  expect(screen.getAllByRole("treeitem")).toHaveLength(4);
+  vi.mocked(call).mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "Expand all folders" }));
+  expect(await screen.findByText("leaf.txt")).toBeVisible();
+  expect(screen.getByText("child.txt")).toBeVisible();
+  expect(selected()).toEqual(["a.txt"]);
+  expect(expanded()).toEqual(
+    new Set([src.id, nested.id, other.id, unopened.id, deep.id]),
+  );
+  const reads = vi
+    .mocked(call)
+    .mock.calls.filter(([request]) => request.type === "list")
+    .map(([request]) => (request.type === "list" ? request.parent : null));
+  expect(reads).toEqual([unopened.id, deep.id]);
+  expect(loadDocument).not.toHaveBeenCalled();
+});
+
+it("cancels Expand all immediately and ignores its late listing after Collapse all", async () => {
+  await mount();
+  const ready = deferred<Response>();
+  const original = vi.mocked(call).getMockImplementation()!;
+  vi.mocked(call).mockImplementation(async (request, type) =>
+    request.type === "list" && request.parent === unopened.id
+      ? ((await ready.promise) as never)
+      : original(request, type),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Expand all folders" }));
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      { type: "list", scope: "p", parent: unopened.id },
+      "entries",
+    ),
+  );
+  expect(
+    screen.getByRole("button", { name: "Expand all folders" }),
+  ).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all folders" }));
+  expect(expanded()).toEqual(new Set());
+  expect(
+    screen.getByRole("button", { name: "Expand all folders" }),
+  ).toBeEnabled();
+  await act(async () =>
+    ready.resolve({
+      type: "entries",
+      entries: [entry("unopened/deep", "directory")],
+      truncated: false,
+    }),
+  );
+  expect(expanded()).toEqual(new Set());
+  expect(screen.queryByText("deep")).toBeNull();
+  expect(useApp.getState().notice).toBe("");
+});
+
+it("does not reopen an individual folder when Collapse all races its pending listing", async () => {
+  await mount();
+  const ready = deferred<Response>();
+  vi.mocked(call).mockImplementationOnce(() => ready.promise as never);
+  fireEvent.click(screen.getByRole("button", { name: "Expand unopened" }));
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all folders" }));
+  await act(async () =>
+    ready.resolve({ type: "entries", entries: [], truncated: false }),
+  );
+  expect(expanded()).toEqual(new Set());
+  expect(screen.getByRole("button", { name: "Expand unopened" })).toBeVisible();
+});
+
+it("keeps expanding readable folders after an unreadable folder and reports partial progress", async () => {
+  const broken = entry("broken", "directory"),
+    good = entry("good", "directory");
+  listings.root.push(broken, good);
+  listings[unopened.id] = [];
+  listings[good.id] = [entry("good/visible.txt")];
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Expand all folders" }));
+  expect(await screen.findByText("visible.txt")).toBeVisible();
+  await waitFor(() =>
+    expect(useApp.getState().notice).toContain(
+      "Some folders could not be expanded",
+    ),
+  );
+  expect(expanded().has(broken.id)).toBe(false);
+  expect(expanded().has(good.id)).toBe(true);
+  expect(screen.getByText("child.txt")).toBeVisible();
+});
+
+it("stops at the native saved-view expansion bound before creating unpersistable state", async () => {
+  await mount();
+  await act(async () =>
+    useApp.setState({
+      explorerExpanded: [
+        src.id,
+        nested.id,
+        other.id,
+        ...Array.from({ length: 509 }, (_, n) => "saved:" + n),
+      ],
+    }),
+  );
+  vi.mocked(call).mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "Expand all folders" }));
+  await waitFor(() =>
+    expect(useApp.getState().notice).toContain("512 folders"),
+  );
+  expect(expanded().size).toBe(512);
+  expect(call).not.toHaveBeenCalled();
+});
+
+it("does not apply a delayed Expand all to a different project", async () => {
+  await mount();
+  const original = vi.mocked(call).getMockImplementation()!,
+    ready = deferred<Response>();
+  vi.mocked(call).mockImplementation(async (request, type) =>
+    request.type === "list" &&
+    request.scope === "p" &&
+    request.parent === unopened.id
+      ? ((await ready.promise) as never)
+      : original(request, type),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Expand all folders" }));
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      { type: "list", scope: "p", parent: unopened.id },
+      "entries",
+    ),
+  );
+  await act(async () =>
+    useApp.setState({
+      project: { ...useApp.getState().project!, id: "new-project" },
+      explorerExpanded: [],
+    }),
+  );
+  await screen.findByText("new-project.txt");
+  await act(async () =>
+    ready.resolve({
+      type: "entries",
+      entries: [entry("unopened/old.txt")],
+      truncated: false,
+    }),
+  );
+  expect(expanded()).toEqual(new Set());
+  expect(screen.queryByText("old.txt")).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "Expand all folders" }),
+  ).toBeEnabled();
 });

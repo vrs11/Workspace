@@ -48,6 +48,8 @@ beforeEach(() => {
       fontSize: 14,
       editorSoftWrap: false,
       editorLineNumbers: true,
+      quickOpenRegex: false,
+      quickOpenIgnored: false,
       recent: [],
       shell: null,
       shellArgs: [],

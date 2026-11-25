@@ -1,5 +1,15 @@
+import { editorModulePath } from "./editorModule";
 import { $, browser, expect } from "@wdio/globals";
-import { readdirSync, writeFileSync } from "node:fs";
+import { ownedFixturePid, shiftSelect } from "./nativeShiftSelection";
+import {
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { execFileSync } from "node:child_process";
+import { resolve, join } from "node:path";
 import type * as Monaco from "monaco-editor";
 import { explorerAction } from "./terminalActions";
 type Probe = Window & { interactionMonaco: typeof Monaco };
@@ -23,6 +33,46 @@ async function key(key: string, code = key, init: KeyboardEventInit = {}) {
     init,
   );
 }
+async function doubleShift() {
+  if (process.platform !== "darwin") {
+    await key("Shift", "ShiftLeft", { shiftKey: true });
+    await key("Shift", "ShiftLeft", { shiftKey: true });
+    return;
+  }
+  const binary = realpathSync(
+    process.env.AW_DESKTOP_BINARY ??
+      resolve("artifacts/desktop-test/agent-workspace"),
+  );
+  const processLine = execFileSync("/bin/ps", ["-axo", "pid=,comm="], {
+    encoding: "utf8",
+  })
+    .split("\n")
+    .map((line) => line.trim().match(/^(\d+)\s+(.*)$/))
+    .find(
+      (match) =>
+        match?.[2] && existsSync(match[2]) && realpathSync(match[2]) === binary,
+    );
+  if (!processLine) throw Error("Owned desktop fixture not found");
+  const helper = resolve("artifacts/desktop-test/shift-taps-macos");
+  if (!existsSync(helper))
+    execFileSync("/usr/bin/swiftc", [
+      "tests/native/shift-taps-macos.swift",
+      "-o",
+      helper,
+    ]);
+  execFileSync(helper, [processLine[1]]);
+}
+async function pickerKey(name: "ArrowDown" | "ArrowUp" | "Enter" | "Escape") {
+  if (process.platform !== "darwin") return key(name);
+  const helper = resolve("artifacts/desktop-test/picker-keys-macos");
+  const source = resolve("tests/native/picker-keys-macos.swift");
+  if (
+    !existsSync(helper) ||
+    statSync(helper).mtimeMs < statSync(source).mtimeMs
+  )
+    execFileSync("/usr/bin/swiftc", [source, "-o", helper]);
+  execFileSync(helper, [ownedFixturePid(), name]);
+}
 describe("quick file navigation and keyboard dialog choices", () => {
   it("opens selected editor text with Double Shift, picks files with arrows/Enter and navigates modal choices", async () => {
     await $("h1").waitForDisplayed();
@@ -43,13 +93,10 @@ describe("quick file navigation and keyboard dialog choices", () => {
     await $('[role="dialog"] button.primary').waitForDisplayed();
     await key("Enter");
     await $('.tree-label[title="hello.ts"]').waitForDisplayed();
-    await $('.tree-label[title="hello.ts"]').doubleClick();
+    await $('.tree-label[title="hello.ts"]').click();
+    await key("Enter");
     await $(".editor-surface textarea.inputarea").waitForExist();
-    const path =
-      "/assets/" +
-      readdirSync("dist-desktop-test/assets").find((name) =>
-        /^monaco-[\w-]+\.js$/.test(name),
-      )!;
+    const path = editorModulePath();
     await browser.execute(async (path) => {
       (window as unknown as Probe).interactionMonaco = (
         await import(path)
@@ -86,15 +133,28 @@ describe("quick file navigation and keyboard dialog choices", () => {
       const editor = monaco.editor
         .getEditors()
         .find((editor) => editor.getModel()?.getValue().includes("greeting"))!;
+      editor.focus();
       editor.setSelection(
         editor
           .getModel()!
           .findMatches("hello", false, false, true, null, false)[0].range,
       );
-      editor.focus();
     });
-    await key("Shift", "ShiftLeft");
-    await key("Shift", "ShiftLeft");
+    await browser.waitUntil(() =>
+      browser.execute(() => {
+        const editor = (window as unknown as Probe).interactionMonaco.editor
+          .getEditors()
+          .find((editor) =>
+            editor.getModel()?.getValue().includes("greeting"),
+          )!;
+        return (
+          document.hasFocus() &&
+          editor.hasTextFocus() &&
+          editor.getModel()!.getValueInRange(editor.getSelection()!) === "hello"
+        );
+      }),
+    );
+    await doubleShift();
     await $(".palette [role=combobox]").waitForDisplayed();
     expect(await $(".palette [role=combobox]").getValue()).toBe("hello");
     await browser.waitUntil(
@@ -130,6 +190,57 @@ describe("quick file navigation and keyboard dialog choices", () => {
     );
     await key("Escape");
     expect(await $('[role="dialog"]').isExisting()).toBe(false);
+    await $('.tree-label[title="hello.ts"]').click();
+    await doubleShift();
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe("hello.ts");
+    await key("Escape");
+    await $('button[aria-label="New terminal"]').click();
+    await $(".terminal-view.active-pane .xterm-helper-textarea").waitForExist();
+    await browser.execute(() => {
+      const input = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-view.active-pane .xterm-helper-textarea",
+      )!;
+      input.focus();
+      const clipboard = new DataTransfer();
+      clipboard.setData("text/plain", "printf '\\nhello.ts\\n'\n");
+      input.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: clipboard,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await $('button[aria-label="Find in terminal"]').click();
+    await $('input[aria-label="Find in terminal"]').setValue("hello.ts");
+    await browser.waitUntil(async () => {
+      await $('button[aria-label="Next match"]').click();
+      return (await $(".terminal-find").getText()).includes("Match");
+    });
+    await key("Escape");
+    await doubleShift();
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe("hello.ts");
+    await key("Escape");
+    writeFileSync(
+      join(process.env.AW_DESKTOP_PROJECT!, "hello.ts"),
+      'export const greeting = "changed";\n',
+    );
+    await $('button[aria-label="Refresh Git"]').click();
+    await $('.git-change-row[title="hello.ts"]').waitForDisplayed();
+    await browser.execute(() => {
+      const row = document
+        .querySelector<HTMLElement>('.git-change-row[title="hello.ts"]')!
+        .closest<HTMLElement>('[role="treeitem"]')!;
+      const tree = row.closest<HTMLElement>('[role="tree"]')!;
+      tree.setAttribute("aria-activedescendant", row.id);
+      tree.focus();
+    });
+    await doubleShift();
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe("hello.ts");
+    await key("Escape");
     writeFileSync(
       "artifacts/evidence/desktop/keyboard-interactions.json",
       JSON.stringify(
@@ -143,12 +254,696 @@ describe("quick file navigation and keyboard dialog choices", () => {
           inputCaretPreserved: true,
           escapeCancel: true,
           shiftSelectionPreserved: true,
+          explorerSelection: true,
+          gitSelection: true,
+          terminalSelection: true,
           profile:
-            "native WebKit; scripted keyboard events, public Monaco selection and real virtualized file results; not physical-device certification",
+            "native WebKit; native macOS Shift modifier events, public Monaco selection, terminal search selection and real virtualized file results; not physical-device certification",
         },
         null,
         2,
       ) + "\n",
+    );
+  });
+  it("opens Quick open on release of a Shift selection in Codex", async function () {
+    const codex = process.env.AW_DESKTOP_CODEX;
+    if (!codex) this.skip();
+    const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
+    await $('button[aria-label="New terminal"]').click();
+    await $(".terminal-view.active-pane .xterm-helper-textarea").waitForExist();
+    const paste = async (text: string) =>
+      browser.execute((text) => {
+        const input = document.querySelector<HTMLTextAreaElement>(
+          ".terminal-view.active-pane .xterm-helper-textarea",
+        )!;
+        input.focus();
+        const data = new DataTransfer();
+        data.setData("text/plain", text);
+        input.dispatchEvent(
+          new ClipboardEvent("paste", {
+            clipboardData: data,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      }, text);
+    const copy = async () =>
+      browser.execute(() => {
+        const data = new DataTransfer();
+        document
+          .querySelector(".terminal-view.active-pane .xterm-helper-textarea")!
+          .dispatchEvent(
+            new ClipboardEvent("copy", {
+              clipboardData: data,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        return data.getData("text/plain");
+      });
+    await paste(
+      `${quote(codex!)} --no-daemon -c check_for_update_on_startup=false\r`,
+    );
+    let trusted = false;
+    await browser.waitUntil(
+      async () => {
+        await browser.execute(() =>
+          window.dispatchEvent(
+            new CustomEvent("workspace-command", {
+              detail: "terminal.selectAll",
+              cancelable: true,
+            }),
+          ),
+        );
+        const text = await copy();
+        if (!trusted && text.includes("Trust this folder?")) {
+          trusted = true;
+          await key("Enter", "Enter", { keyCode: 13, which: 13 });
+          return false;
+        }
+        return (
+          trusted &&
+          !text.includes("Trust this folder?") &&
+          (text.includes("? for shortcuts") ||
+            text.includes("context left") ||
+            text.includes("›"))
+        );
+      },
+      { timeout: 30000, timeoutMsg: "Installed Codex did not show its TUI" },
+    );
+    await paste("hello.ts");
+    await browser.waitUntil(
+      async () => {
+        await browser.execute(() =>
+          window.dispatchEvent(
+            new CustomEvent("workspace-command", {
+              detail: "terminal.selectAll",
+              cancelable: true,
+            }),
+          ),
+        );
+        const text = await copy();
+        return (
+          text.includes("hello.ts") && text.includes("tab to queue message")
+        );
+      },
+      {
+        timeout: 30000,
+        timeoutMsg:
+          "Codex did not finish initializing the draft and session footer",
+      },
+    );
+    await $(
+      '.terminal-view.active-pane .terminal-emulator[data-terminal-graphics-ready="true"]',
+    ).waitForExist();
+    const locate = async () => {
+      await browser.execute(() =>
+        window.dispatchEvent(
+          new CustomEvent("workspace-command", {
+            detail: "terminal.selectAll",
+            cancelable: true,
+          }),
+        ),
+      );
+      const lines = (await copy()).split(/\r?\n/);
+      const row = lines.findLastIndex((line) => line.includes("hello.ts"));
+      if (row < 0) throw Error("Codex draft missing from its visible buffer");
+      const column = [...lines[row].slice(0, lines[row].indexOf("hello.ts"))]
+        .length;
+      return browser.execute(
+        (row, column, total) => {
+          const input = document.querySelector<HTMLTextAreaElement>(
+            ".terminal-view.active-pane .xterm-helper-textarea",
+          )!;
+          const screen = document.querySelector<HTMLElement>(
+            ".terminal-view.active-pane .xterm-screen",
+          )!;
+          const cell = input.getBoundingClientRect(),
+            box = screen.getBoundingClientRect();
+          const rows = Math.round(box.height / cell.height);
+          const visibleRow = row - Math.max(0, total - rows);
+          if (visibleRow < 0 || visibleRow >= rows)
+            throw Error("Codex draft is outside the viewport");
+          return {
+            x: box.left + (column + 8) * cell.width,
+            y: box.top + (visibleRow + 0.5) * cell.height,
+            width: cell.width,
+            mouse: !!input.closest(".enable-mouse-events"),
+          };
+        },
+        row,
+        column,
+        lines.length,
+      );
+    };
+    const point = await locate();
+    expect(point.mouse).toBe(true);
+    await browser.execute(() => {
+      const trace: object[] = [];
+      (
+        window as unknown as { shiftSelectionTrace: object[] }
+      ).shiftSelectionTrace = trace;
+      for (const type of [
+        "pointerdown",
+        "mousedown",
+        "pointerup",
+        "mouseup",
+        "keydown",
+        "keyup",
+        "blur",
+      ])
+        window.addEventListener(
+          type,
+          (event) => {
+            const input = event as MouseEvent & KeyboardEvent;
+            trace.push({
+              type,
+              key: input.key,
+              shift: input.shiftKey,
+              trusted: event.isTrusted,
+              selecting: document
+                .querySelector(".terminal-view.active-pane .terminal-emulator")
+                ?.getAttribute("data-terminal-selecting"),
+            });
+          },
+          true,
+        );
+    });
+    await shiftSelect(
+      {
+        x: Math.round(point.x - point.width * 8),
+        y: Math.round(point.y),
+      },
+      { x: Math.round(point.x), y: Math.round(point.y) },
+    );
+    const selected = await copy();
+    writeFileSync(
+      "artifacts/evidence/desktop/shift-selection-trace.json",
+      JSON.stringify(
+        await browser.execute(
+          () =>
+            (window as unknown as { shiftSelectionTrace: object[] })
+              .shiftSelectionTrace,
+        ),
+        null,
+        2,
+      ),
+    );
+    expect(selected).toBe("hello.ts");
+    writeFileSync(
+      "artifacts/evidence/desktop/codex-selection.json",
+      JSON.stringify({ point, selected }, null, 2),
+    );
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe("hello.ts");
+    await browser.waitUntil(
+      async () => (await $(".palette").$$("[role=option]")).length > 0,
+    );
+    expect(await $(".palette").$("[role=option]").getText()).toContain(
+      "hello.ts",
+    );
+    await key("Escape");
+    await browser.waitUntil(async () => !(await $(".palette").isExisting()));
+    const wordPoint = await locate();
+    await browser.execute((point) => {
+      const screen = document.querySelector(
+        ".terminal-view.active-pane .xterm-screen",
+      )!;
+      // A real double-click includes its first click, which also replaces
+      // locate()'s Select All through xterm's normal selection lifecycle.
+      for (const detail of [1, 2]) {
+        const init = {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          detail,
+          shiftKey: true,
+          clientX: point.x - point.width * 4,
+          clientY: point.y,
+        };
+        screen.dispatchEvent(
+          new MouseEvent("mousedown", { ...init, buttons: 1 }),
+        );
+        document.dispatchEvent(
+          new MouseEvent("mouseup", { ...init, buttons: 0 }),
+        );
+      }
+    }, wordPoint);
+    const wordSelection = await copy();
+    expect(wordSelection).toBe("hello.ts");
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe("hello.ts");
+    await key("Escape");
+    writeFileSync(
+      "artifacts/evidence/desktop/codex-selection.json",
+      JSON.stringify(
+        {
+          point,
+          selected,
+          wordSelection,
+          selectionSource: "xterm native selection, identical to Copy",
+          query: "hello.ts",
+          mouseSelection: true,
+          doubleClickSelection: true,
+          opensOnMouseRelease: true,
+          promptSubmitted: false,
+        },
+        null,
+        2,
+      ),
+    );
+  });
+  it("preserves program mouse input and opens only for completed Shift selections", async () => {
+    const project = process.env.AW_DESKTOP_PROJECT!;
+    const script = join(project, ".workspace-mouse-probe.py");
+    const events = join(project, ".workspace-mouse-events.bin");
+    writeFileSync(script, readFileSync("tests/native/mouse-selection.py"));
+    const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
+    await $('button[aria-label="New terminal"]').click();
+    await $(".terminal-view.active-pane .xterm-helper-textarea").waitForExist();
+    await browser.execute(
+      (command) => {
+        const input = document.querySelector<HTMLTextAreaElement>(
+          ".terminal-view.active-pane .xterm-helper-textarea",
+        )!;
+        input.focus();
+        const data = new DataTransfer();
+        data.setData("text/plain", command);
+        input.dispatchEvent(
+          new ClipboardEvent("paste", {
+            clipboardData: data,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      },
+      `python3 ${quote(script)} ${quote(events)}\r`,
+    );
+    const copy = () =>
+      browser.execute(() => {
+        const data = new DataTransfer();
+        document
+          .querySelector(".terminal-view.active-pane .xterm-helper-textarea")!
+          .dispatchEvent(
+            new ClipboardEvent("copy", {
+              clipboardData: data,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        return data.getData("text/plain");
+      });
+    await browser.waitUntil(async () => {
+      await browser.execute(() =>
+        window.dispatchEvent(
+          new CustomEvent("workspace-command", {
+            detail: "terminal.selectAll",
+            cancelable: true,
+          }),
+        ),
+      );
+      return (await copy()).includes("MOUSE PROBE READY");
+    });
+    const wordClick = (double = true, shift = false) =>
+      browser.execute(
+        (double, shift) => {
+          const input = document.querySelector<HTMLTextAreaElement>(
+            ".terminal-view.active-pane .xterm-helper-textarea",
+          )!;
+          const screen = document.querySelector<HTMLElement>(
+            ".terminal-view.active-pane .xterm-screen",
+          )!;
+          input.focus();
+          const cell = input.getBoundingClientRect(),
+            box = screen.getBoundingClientRect();
+          const init = {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            shiftKey: shift,
+            clientX: box.left + cell.width * 7.5,
+            clientY: box.top + cell.height * 0.5,
+          };
+          for (const detail of double ? [1, 2] : [1]) {
+            screen.dispatchEvent(
+              new MouseEvent("mousedown", { ...init, detail, buttons: 1 }),
+            );
+            document.dispatchEvent(
+              new MouseEvent("mouseup", { ...init, detail, buttons: 0 }),
+            );
+          }
+        },
+        double,
+        shift,
+      );
+    // Clear the readiness Select All without opening anything.
+    await wordClick(false, true);
+    expect(await copy()).toBe("");
+    expect(await $(".palette").isExisting()).toBe(false);
+    await wordClick();
+    expect(await copy()).toBe("");
+    await browser.waitUntil(() => readFileSync(events, "utf8").includes(";1m"));
+    expect(await $(".palette").isExisting()).toBe(false);
+    expect(await copy()).toBe("");
+    const programReports = readFileSync(events, "utf8");
+    expect(programReports.replaceAll("\x1b", "ESC")).toMatch(
+      /ESC\[<0;\d+;\d+M/,
+    );
+    expect(programReports.replaceAll("\x1b", "ESC")).toMatch(
+      /ESC\[<0;\d+;\d+m/,
+    );
+    await wordClick(true, true);
+    const nativeSelection = await copy();
+    expect(nativeSelection).toBe("probe/日本語-file.ts");
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe(
+      nativeSelection,
+    );
+    await key("Escape");
+    expect(readFileSync(events, "utf8")).toBe(programReports);
+    await browser.execute(() =>
+      document
+        .querySelector<HTMLTextAreaElement>(
+          ".terminal-view.active-pane .xterm-helper-textarea",
+        )!
+        .focus(),
+    );
+    await doubleShift();
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe(
+      nativeSelection,
+    );
+    await key("Escape");
+    await wordClick(false, true);
+    expect(await copy()).toBe("");
+    expect(await $(".palette").isExisting()).toBe(false);
+    await doubleShift();
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe("");
+    await key("Escape");
+    for (const cancel of ["Escape", "shift-up", "blur"]) {
+      await browser.execute((cancel) => {
+        const input = document.querySelector<HTMLTextAreaElement>(
+          ".terminal-view.active-pane .xterm-helper-textarea",
+        )!;
+        const screen = document.querySelector<HTMLElement>(
+          ".terminal-view.active-pane .xterm-screen",
+        )!;
+        input.focus();
+        const cell = input.getBoundingClientRect(),
+          box = screen.getBoundingClientRect();
+        const init = {
+          bubbles: true,
+          cancelable: true,
+          shiftKey: true,
+          button: 0,
+          detail: 1,
+          clientX: box.left + 1,
+          clientY: box.top + cell.height * 0.5,
+        };
+        screen.dispatchEvent(
+          new MouseEvent("mousedown", { ...init, buttons: 1 }),
+        );
+        document.dispatchEvent(
+          new MouseEvent("mousemove", {
+            ...init,
+            buttons: 1,
+            clientX: box.left + cell.width * 20,
+          }),
+        );
+        if (cancel === "blur") window.dispatchEvent(new Event("blur"));
+        else
+          input.dispatchEvent(
+            new KeyboardEvent(cancel === "Escape" ? "keydown" : "keyup", {
+              key: cancel === "Escape" ? "Escape" : "Shift",
+              bubbles: true,
+            }),
+          );
+        document.dispatchEvent(
+          new MouseEvent("mouseup", { ...init, buttons: 0 }),
+        );
+      }, cancel);
+      expect(await $(".palette").isExisting()).toBe(false);
+      expect(await copy()).toBe("");
+    }
+    const beforeScroll = readFileSync(events).length;
+    await browser.execute(() => {
+      const screen = document.querySelector(
+        ".terminal-view.active-pane .xterm-screen",
+      )!;
+      const box = screen.getBoundingClientRect();
+      screen.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          deltaY: 80,
+          clientX: box.left + 20,
+          clientY: box.top + 10,
+        }),
+      );
+    });
+    await browser.waitUntil(() => readFileSync(events).length > beforeScroll);
+    writeFileSync(
+      "artifacts/evidence/desktop/terminal-native-selection.json",
+      JSON.stringify(
+        {
+          nativeSelection,
+          queryMatchesCopy: true,
+          clearedSelectionHasEmptyQuery: true,
+          programReports,
+          onlyShiftSelectionSuppressesReports: true,
+          scrollingPreserved: true,
+          unicodeWordSelection: true,
+          cancellationsDoNotOpen: true,
+        },
+        null,
+        2,
+      ),
+    );
+    await key("c", "KeyC", { ctrlKey: true, keyCode: 67, which: 67 });
+  });
+  it("starts a fresh Shift selection in a plain shell and opens on mouse release", async () => {
+    await $('button[aria-label="New terminal"]').click();
+    await $(".terminal-view.active-pane .xterm-helper-textarea").waitForExist();
+    await browser.execute(() => {
+      const input = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-view.active-pane .xterm-helper-textarea",
+      )!;
+      input.focus();
+      const data = new DataTransfer();
+      data.setData(
+        "text/plain",
+        "printf '\\033[2J\\033[H%s\\n' 'shell-native-file.ts'\r",
+      );
+      input.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: data,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await browser.waitUntil(() =>
+      browser.execute(() => {
+        window.dispatchEvent(
+          new CustomEvent("workspace-command", {
+            detail: "terminal.selectAll",
+            cancelable: true,
+          }),
+        );
+        const data = new DataTransfer();
+        document
+          .querySelector(".terminal-view.active-pane .xterm-helper-textarea")!
+          .dispatchEvent(
+            new ClipboardEvent("copy", {
+              clipboardData: data,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        return data
+          .getData("text/plain")
+          .split(/\r?\n/)
+          .includes("shell-native-file.ts");
+      }),
+    );
+    const point = await browser.execute(() => {
+      const input = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-view.active-pane .xterm-helper-textarea",
+      )!;
+      const screen = document.querySelector<HTMLElement>(
+        ".terminal-view.active-pane .xterm-screen",
+      )!;
+      const box = screen.getBoundingClientRect(),
+        cell = input.getBoundingClientRect();
+      return {
+        x: box.left + 1,
+        y: box.top + cell.height * 0.5,
+        end: box.left + cell.width * 20,
+        mouse: !!input.closest(".enable-mouse-events"),
+      };
+    });
+    expect(point.mouse).toBe(false);
+    await shiftSelect(point, { x: point.end, y: point.y });
+    await $(".palette [role=combobox]").waitForDisplayed();
+    expect(await $(".palette [role=combobox]").getValue()).toBe(
+      "shell-native-file.ts",
+    );
+    await key("Escape");
+  });
+  it("remembers Quick open preferences and owns native arrows, Enter and Escape throughout the modal", async () => {
+    const project = process.env.AW_DESKTOP_PROJECT!;
+    const preferences = join(process.env.AW_DESKTOP_DATA!, "settings.json");
+    writeFileSync(join(project, ".gitignore"), "ignored-picker.ts\n");
+    writeFileSync(
+      join(project, "ignored-picker.ts"),
+      "export const ignored = true;\n",
+    );
+    const openPicker = async () => {
+      await browser.execute(() =>
+        window.dispatchEvent(
+          Object.assign(
+            new CustomEvent("workspace-command", {
+              detail: "app.quickOpen",
+              cancelable: true,
+            }),
+            { selectionQuery: "" },
+          ),
+        ),
+      );
+      await $(".palette [role=combobox]").waitForDisplayed();
+      await $(".palette [role=combobox]").setValue("\\.ts$");
+    };
+    await openPicker();
+    await $('.palette input[aria-label="Use regular expression"]').click();
+    const ignored = $('.palette input[type="checkbox"]:not([aria-label])');
+    await ignored.click();
+    await browser.waitUntil(() => {
+      const saved = JSON.parse(readFileSync(preferences, "utf8"));
+      return saved.quickOpenRegex === true && saved.quickOpenIgnored === true;
+    });
+    await browser.waitUntil(
+      async () => (await $(".palette").$$("[role=option]")).length === 3,
+    );
+    await pickerKey("Escape");
+    await $(".palette").waitForExist({ reverse: true });
+    await openPicker();
+    expect(
+      await $(
+        '.palette input[aria-label="Use regular expression"]',
+      ).isSelected(),
+    ).toBe(true);
+    expect(
+      await $('.palette input[type="checkbox"]:not([aria-label])').isSelected(),
+    ).toBe(true);
+    await browser.waitUntil(
+      async () => (await $(".palette").$$("[role=option]")).length === 3,
+    );
+    const all = await $(".palette").$$("[role=option]");
+    const first = await all[0].getText();
+    const second = await all[1].getText();
+    // Title and shell are outside SearchPanel; body focus is outside the modal.
+    // None of these keys may require moving focus back to the query input.
+    for (const focus of ["checkbox", "title", "shell", "body"]) {
+      await browser.execute((focus) => {
+        if (focus === "body") {
+          (document.activeElement as HTMLElement).blur();
+          return;
+        }
+        const target = document.querySelector<HTMLElement>(
+          focus === "checkbox"
+            ? '.palette input[aria-label="Use regular expression"]'
+            : focus === "title"
+              ? ".palette h2"
+              : focus === "shell"
+                ? ".palette"
+                : "body",
+        )!;
+        target.tabIndex = -1;
+        target.focus();
+      }, focus);
+      if (focus === "body")
+        expect(
+          await browser.execute(() => document.activeElement === document.body),
+        ).toBe(true);
+      expect(
+        await browser.execute(
+          () => document.activeElement?.getAttribute("role") === "combobox",
+        ),
+      ).toBe(false);
+      await pickerKey("ArrowDown");
+      await browser.waitUntil(
+        async () =>
+          (await $(
+            '.palette [role="option"][aria-selected="true"]',
+          ).getText()) === second,
+      );
+      expect(
+        await browser.execute(
+          () => document.activeElement?.getAttribute("role") === "combobox",
+        ),
+      ).toBe(false);
+      await pickerKey("ArrowUp");
+      await browser.waitUntil(
+        async () =>
+          (await $(
+            '.palette [role="option"][aria-selected="true"]',
+          ).getText()) === first,
+      );
+    }
+    await pickerKey("Escape");
+    await $(".palette").waitForExist({ reverse: true });
+    await openPicker();
+    await browser.waitUntil(
+      async () => (await $(".palette").$$("[role=option]")).length === 3,
+    );
+    await browser.execute(() => {
+      const modal = document.querySelector<HTMLElement>(".palette")!;
+      modal.focus();
+    });
+    await pickerKey("ArrowDown");
+    await browser.waitUntil(
+      async () =>
+        (await $(
+          '.palette [role="option"][aria-selected="true"]',
+        ).getText()) === second,
+    );
+    await pickerKey("ArrowUp");
+    await browser.waitUntil(
+      async () =>
+        (await $(
+          '.palette [role="option"][aria-selected="true"]',
+        ).getText()) === first,
+    );
+    await pickerKey("ArrowDown");
+    const selected = await $(
+      '.palette [role="option"][aria-selected="true"]',
+    ).getText();
+    await pickerKey("Enter");
+    await $(".palette").waitForExist({ reverse: true });
+    expect(
+      await $('.tab [role="tab"][aria-selected="true"]').getText(),
+    ).toContain(selected);
+    writeFileSync(
+      "artifacts/evidence/desktop/quick-open-preferences.json",
+      JSON.stringify(
+        {
+          persistedRegex: true,
+          persistedIgnored: true,
+          ignoredFileIncluded: true,
+          arrowDown: true,
+          arrowUp: true,
+          enterOpensSelection: true,
+          nonInputFocus: ["checkbox", "title", "shell", "body"],
+          escapeClosesWithoutInputFocus: true,
+          keyboard:
+            process.platform === "darwin"
+              ? "native CGEvents"
+              : "desktop driver",
+        },
+        null,
+        2,
+      ),
     );
   });
 });

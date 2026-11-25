@@ -1596,6 +1596,225 @@ fn native_drag_moves_are_exclusive_and_refuse_self_or_descendant_destinations() 
     );
 }
 
+#[test]
+fn resolved_moves_keep_both_names_and_preserve_file_extensions_and_folders() {
+    use agent_workspace::dto::FileConflictPolicy;
+    let mut f = Fixture::new();
+    f.write("a.txt", "incoming");
+    std::fs::create_dir_all(f.root.join("destination/tree")).unwrap();
+    std::fs::create_dir_all(f.root.join("tree/nested")).unwrap();
+    f.write("tree/nested/child", "incoming child");
+    f.write("destination/tree/old", "old child");
+    f.write("destination/a.txt", "original");
+    f.write("destination/a copy.txt", "previous copy");
+    let parent = f.w.register("destination".into());
+    let job =
+        f.w.prepare_dropped_move_with_conflict(
+            &[f.root.join("a.txt"), f.root.join("tree")],
+            Some(&parent),
+            FileConflictPolicy::KeepBoth,
+            Some(&f.storage),
+        )
+        .unwrap();
+    let result = job.execute();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    f.w.finish_dropped_move(&result).unwrap();
+    drop(job);
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("destination/a.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("destination/a copy.txt")).unwrap(),
+        "previous copy"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("destination/a copy 2.txt")).unwrap(),
+        "incoming"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("destination/tree/old")).unwrap(),
+        "old child"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("destination/tree copy/nested/child")).unwrap(),
+        "incoming child"
+    );
+    assert!(!f.root.join("a.txt").exists());
+    assert!(!f.root.join("tree").exists());
+}
+
+#[test]
+fn resolved_replace_moves_retain_the_complete_old_file_and_folder_in_recovery() {
+    use agent_workspace::dto::FileConflictPolicy;
+    for directory in [false, true] {
+        let mut f = Fixture::new();
+        std::fs::create_dir(f.root.join("destination")).unwrap();
+        if directory {
+            std::fs::create_dir_all(f.root.join("item/nested")).unwrap();
+            std::fs::create_dir_all(f.root.join("destination/item/nested")).unwrap();
+            f.write("item/nested/new", "new child");
+            f.write("destination/item/nested/old", "old child");
+        } else {
+            f.write("item", "new bytes");
+            f.write("destination/item", "old bytes");
+        }
+        let parent = f.w.register("destination".into());
+        let job =
+            f.w.prepare_dropped_move_with_conflict(
+                &[f.root.join("item")],
+                Some(&parent),
+                FileConflictPolicy::Replace,
+                Some(&f.storage),
+            )
+            .unwrap();
+        let result = job.execute();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        f.w.finish_dropped_move(&result).unwrap();
+        drop(job);
+        assert!(!f.root.join("item").exists());
+        let Response::Items { items, .. } =
+            agent_workspace::files::trash_list(&f.w.project.id, &f.storage).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        if directory {
+            assert_eq!(
+                std::fs::read_to_string(f.root.join("destination/item/nested/new")).unwrap(),
+                "new child"
+            );
+            std::fs::remove_dir_all(f.root.join("destination/item")).unwrap();
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(f.root.join("destination/item")).unwrap(),
+                "new bytes"
+            );
+            std::fs::remove_file(f.root.join("destination/item")).unwrap();
+        }
+        f.w.trash_restore(&items[0].id, &f.storage).unwrap();
+        let restored = if directory {
+            "destination/item/nested/old"
+        } else {
+            "destination/item"
+        };
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(restored)).unwrap(),
+            if directory { "old child" } else { "old bytes" }
+        );
+    }
+}
+
+#[test]
+fn resolved_replace_refuses_changed_destinations_and_restores_them_when_source_move_fails() {
+    use agent_workspace::dto::FileConflictPolicy;
+    for change_destination in [false, true] {
+        let mut f = Fixture::new();
+        std::fs::create_dir(f.root.join("destination")).unwrap();
+        f.write("item", "source");
+        f.write("destination/item", "old destination");
+        let parent = f.w.register("destination".into());
+        let job =
+            f.w.prepare_dropped_move_with_conflict(
+                &[f.root.join("item")],
+                Some(&parent),
+                FileConflictPolicy::Replace,
+                Some(&f.storage),
+            )
+            .unwrap();
+        if change_destination {
+            f.write("destination/item", "changed destination");
+        } else {
+            std::fs::remove_file(f.root.join("item")).unwrap();
+        }
+        let result = job.execute();
+        assert!(result.error.is_some());
+        assert!(result.targets.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("destination/item")).unwrap(),
+            if change_destination {
+                "changed destination"
+            } else {
+                "old destination"
+            }
+        );
+        if change_destination {
+            assert_eq!(
+                std::fs::read_to_string(f.root.join("item")).unwrap(),
+                "source"
+            );
+        }
+    }
+}
+
+#[test]
+fn resolved_internal_moves_use_scoped_handles_and_retain_replaced_bytes() {
+    use agent_workspace::dto::FileConflictPolicy;
+    for policy in [FileConflictPolicy::KeepBoth, FileConflictPolicy::Replace] {
+        let mut f = Fixture::new();
+        std::fs::create_dir_all(f.root.join("source")).unwrap();
+        std::fs::create_dir_all(f.root.join("destination")).unwrap();
+        f.write("source/item.txt", "incoming");
+        f.write("destination/item.txt", "old destination");
+        let source = f.w.register("source/item.txt".into());
+        let destination = f.w.register("destination".into());
+        f.w.move_entry_with_conflict(&source, Some(&destination), policy, &f.storage)
+            .unwrap();
+        let name = if policy == FileConflictPolicy::KeepBoth {
+            "destination/item copy.txt"
+        } else {
+            "destination/item.txt"
+        };
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(name)).unwrap(),
+            "incoming"
+        );
+        assert!(!f.root.join("source/item.txt").exists());
+        if policy == FileConflictPolicy::Replace {
+            let Response::Items { items, .. } =
+                agent_workspace::files::trash_list(&f.w.project.id, &f.storage).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(items.len(), 1);
+            std::fs::remove_file(f.root.join(name)).unwrap();
+            f.w.trash_restore(&items[0].id, &f.storage).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(f.root.join(name)).unwrap(),
+                "old destination"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resolved_internal_moves_refuse_a_source_parent_replaced_by_an_external_symlink() {
+    use agent_workspace::dto::FileConflictPolicy;
+    for policy in [FileConflictPolicy::KeepBoth, FileConflictPolicy::Replace] {
+        let mut f = Fixture::new();
+        std::fs::create_dir_all(f.root.join("source")).unwrap();
+        std::fs::create_dir_all(f.root.join("destination")).unwrap();
+        let outside = f._tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("item.txt"), "outside bytes").unwrap();
+        f.write("source/item.txt", "incoming");
+        let source = f.w.register("source/item.txt".into());
+        let destination = f.w.register("destination".into());
+        std::fs::remove_dir_all(f.root.join("source")).unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("source")).unwrap();
+        assert!(
+            f.w.move_entry_with_conflict(&source, Some(&destination), policy, &f.storage)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("item.txt")).unwrap(),
+            "outside bytes"
+        );
+        assert!(!f.root.join("destination/item.txt").exists());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn native_drag_move_preserves_native_file_name_bytes_and_executable_mode() {

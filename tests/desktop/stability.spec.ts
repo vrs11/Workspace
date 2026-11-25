@@ -1,6 +1,7 @@
+import { editorModulePath } from "./editorModule";
 import { browser, $, expect } from "@wdio/globals";
 import { execFileSync } from "node:child_process";
-import { writeFileSync, readdirSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type * as Monaco from "monaco-editor";
 describe("native editor lifetime stability", () => {
@@ -71,9 +72,11 @@ describe("native editor lifetime stability", () => {
     await browser.execute(() => {
       const file = document.querySelector('.tree-label[title="hello.ts"]');
       if (!file) throw new Error("Fixture file missing");
-      file.closest('[role="treeitem"]')!.dispatchEvent(
-        new MouseEvent("dblclick", { bubbles: true, detail: 2 }),
-      );
+      file
+        .closest('[role="treeitem"]')!
+        .dispatchEvent(
+          new MouseEvent("dblclick", { bubbles: true, detail: 2 }),
+        );
     });
     await $(".main-editor .monaco-editor").waitForExist();
     // Allow the normal language-service debounce/initialization before taking a
@@ -262,11 +265,7 @@ describe("native editor lifetime stability", () => {
           }
         ).__editorLifetime,
     );
-    const module =
-      "/assets/" +
-      readdirSync("dist-desktop-test/assets").find((name) =>
-        /^monaco-[\w-]+\.js$/.test(name),
-      )!;
+    const module = editorModulePath();
     const retained = await browser.execute(async (path) => {
       const { monaco } = (await import(path)) as { monaco: typeof Monaco };
       return {

@@ -42,6 +42,18 @@ async function key(
   );
 }
 const input = ".editor-surface .monaco-editor textarea.inputarea";
+async function openFile(name: string) {
+  // The embedded driver sends click pairs without the native dblclick event.
+  await browser.execute((name) => {
+    const label = [
+      ...document.querySelectorAll<HTMLElement>(".tree-label"),
+    ].find((node) => node.title === name);
+    if (!label) throw new Error(`Missing fixture: ${name}`);
+    label
+      .closest('[role="treeitem"]')!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+  }, name);
+}
 const platform =
   process.platform === "darwin" ? { metaKey: true } : { ctrlKey: true };
 async function paste(text: string) {
@@ -178,7 +190,7 @@ describe("native search, multicursor and IntelliJ-style autosave", () => {
     await $('[role="dialog"] button.primary').waitForDisplayed();
     await $('[role="dialog"] button.primary').click();
     await $('.tree-label[title="multi.txt"]').waitForDisplayed();
-    await $('.tree-label[title="multi.txt"]').doubleClick();
+    await openFile("multi.txt");
     await $(input).waitForExist();
     await openFind();
     await $(".find-widget.visible .monaco-findInput textarea").setValue(
@@ -366,7 +378,7 @@ describe("native search, multicursor and IntelliJ-style autosave", () => {
     await $("button=Save autosave preferences").click();
     await $('[aria-label="Close settings"]').click();
     await $('[aria-label="Project files"]').click();
-    await $('.tree-label[title="multi.txt"]').doubleClick();
+    await openFile("multi.txt");
     await $(input).waitForExist();
     await paste("// terminal focus\n");
     await $('button[aria-label="New terminal"]').click();
@@ -387,7 +399,7 @@ describe("native search, multicursor and IntelliJ-style autosave", () => {
     await browser.waitUntil(() =>
       readFileSync(path, "utf8").includes("close saves"),
     );
-    await $('.tree-label[title="multi.txt"]').doubleClick();
+    await openFile("multi.txt");
     await $(input).waitForExist();
     await paste("// unsaved local\n");
     writeFileSync(path, "external version\n");

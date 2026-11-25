@@ -12,6 +12,7 @@ export function delimitedRows(text: string, delimiter: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [],
     cell = "",
+    start = 0,
     quoted = false,
     afterQuote = false;
   const field = () => {
@@ -35,30 +36,40 @@ export function delimitedRows(text: string, delimiter: string): string[][] {
     if (quoted) {
       if (char === '"') {
         if (text[i + 1] === '"') {
-          cell += '"';
+          cell += text.slice(start, i) + '"';
           i++;
+          start = i + 1;
         } else {
+          cell += text.slice(start, i);
+          start = i + 1;
           quoted = false;
           afterQuote = true;
         }
-      } else cell += char;
-    } else if (char === delimiter) field();
-    else if (char === "\r" || char === "\n") {
+      }
+    } else if (char === delimiter) {
+      cell += text.slice(start, i);
+      field();
+      start = i + 1;
+    } else if (char === "\r" || char === "\n") {
+      cell += text.slice(start, i);
       if (char === "\r" && text[i + 1] === "\n") i++;
       record();
-    } else if (char === '"' && !cell && !afterQuote) quoted = true;
-    else {
+      start = i + 1;
+    } else if (char === '"' && i === start && !cell && !afterQuote) {
+      quoted = true;
+      start = i + 1;
+    } else {
       if (afterQuote)
         throw new Error(
           "Invalid table: unexpected content after a quoted field.",
         );
-      cell += char;
     }
   }
   if (quoted)
     throw new Error(
       "Unclosed quoted field. Finish the value or use Code mode.",
     );
+  cell += text.slice(start);
   if (cell || row.length || afterQuote) record();
   return rows;
 }

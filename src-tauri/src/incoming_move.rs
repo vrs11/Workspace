@@ -1,6 +1,6 @@
 //! Explicit OS offers moved with exclusive handle-relative renames; never copy/delete.
 use crate::{
-    dto::{Entry, Response},
+    dto::{Entry, FileConflictPolicy, Response},
     error::{AppError, Result},
     security,
     workspace::Workspace,
@@ -27,6 +27,9 @@ pub struct IncomingMove {
     destination: Dir,
     base: PathBuf,
     sources: Vec<Source>,
+    targets: Vec<PathBuf>,
+    replacements: Vec<Option<String>>,
+    storage: Option<crate::storage::Storage>,
     activity: Arc<AtomicU8>,
 }
 pub struct MoveResult {
@@ -130,6 +133,15 @@ impl Workspace {
         paths: &[PathBuf],
         parent: Option<&str>,
     ) -> Result<IncomingMove> {
+        self.prepare_dropped_move_with_conflict(paths, parent, FileConflictPolicy::Reject, None)
+    }
+    pub fn prepare_dropped_move_with_conflict(
+        &self,
+        paths: &[PathBuf],
+        parent: Option<&str>,
+        conflict: FileConflictPolicy,
+        storage: Option<&crate::storage::Storage>,
+    ) -> Result<IncomingMove> {
         self.authorize(&self.project.id, true, true)?;
         if paths.is_empty() || paths.len() > 100 {
             return Err(AppError::limit());
@@ -156,6 +168,8 @@ impl Workspace {
                     .any(|d| *d != s.absolute && s.absolute.starts_with(d))
         });
         let mut sources = Vec::<Source>::new();
+        let mut targets = Vec::<PathBuf>::new();
+        let mut replacements = Vec::new();
         for source in parsed {
             let target = Path::new(&self.project.root).join(&base).join(&source.leaf);
             if target == source.absolute {
@@ -180,18 +194,94 @@ impl Workspace {
                     "Close the source's editors and previews before moving it",
                 ));
             }
-            let exists = match destination.symlink_metadata(&source.leaf) {
+            let mut target_leaf = source.leaf.clone();
+            let exists = match destination.symlink_metadata(&target_leaf) {
                 Ok(_) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error.into()),
             };
-            if sources.iter().any(|old| old.leaf == source.leaf) || exists {
+            let duplicate = targets.contains(&target_leaf);
+            if (exists || duplicate) && conflict == FileConflictPolicy::Reject {
                 return Err(AppError::new(
                     "alreadyExists",
                     format!(
                         "“{}” already exists in the destination folder. Choose another folder.",
                         security::display(&source.leaf)
                     ),
+                ));
+            }
+            let mut replacement = None;
+            if (exists || duplicate) && conflict == FileConflictPolicy::KeepBoth {
+                let mut available = false;
+                for number in 1..1000 {
+                    target_leaf = crate::file_copy::copy_name(
+                        &source.leaf,
+                        number,
+                        source.kind == "directory",
+                    );
+                    if targets.contains(&target_leaf) {
+                        continue;
+                    }
+                    match destination.symlink_metadata(&target_leaf) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            available = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if !available {
+                    return Err(AppError::new(
+                        "alreadyExists",
+                        "Too many copies have this name. Choose another folder.",
+                    ));
+                }
+            } else if exists && conflict == FileConflictPolicy::Replace {
+                let path = base.join(&target_leaf);
+                if storage.is_some_and(|storage| {
+                    storage.root.canonicalize().is_ok_and(|recovery| {
+                        recovery.starts_with(Path::new(&self.project.root).join(&path))
+                    })
+                }) {
+                    return Err(AppError::new(
+                        "unsafePath",
+                        "This destination contains Workspace's recovery data and cannot be replaced.",
+                    ));
+                }
+                if paths
+                    .iter()
+                    .any(|source| source.starts_with(Path::new(&self.project.root).join(&path)))
+                {
+                    return Err(AppError::new(
+                        "unsafePath",
+                        "A destination containing one of the sources cannot be replaced.",
+                    ));
+                }
+                if self
+                    .documents
+                    .values()
+                    .any(|d| Path::new(&d.dto.path).starts_with(&path))
+                    || self
+                        .media
+                        .values()
+                        .any(|m| Path::new(&m.info.path).starts_with(&path))
+                {
+                    return Err(AppError::conflict(
+                        "Close the destination's editors and previews before replacing it",
+                    ));
+                }
+                replacement = Some(crate::files::entry_fingerprint(&destination, &target_leaf)?.0);
+                if storage.is_none() {
+                    return Err(AppError::new(
+                        "internal",
+                        "Replacement recovery is unavailable",
+                    ));
+                }
+            } else if duplicate {
+                return Err(AppError::new(
+                    "alreadyExists",
+                    "Several sources have the same name. Choose Keep both to move all of them.",
                 ));
             }
             #[cfg(unix)]
@@ -213,19 +303,10 @@ impl Workspace {
                     "This drop crosses disks. No files were moved. Use the system file manager to move them between disks.",
                 ));
             }
+            targets.push(target_leaf);
+            replacements.push(replacement);
             sources.push(source);
         }
-        // A selected directory already includes selected descendants.
-        let directories: Vec<_> = sources
-            .iter()
-            .filter(|s| s.kind == "directory")
-            .map(|s| s.absolute.clone())
-            .collect();
-        sources.retain(|s| {
-            !directories
-                .iter()
-                .any(|d| *d != s.absolute && s.absolute.starts_with(d))
-        });
         let root = self.dir.try_clone()?;
         self.activity
             .compare_exchange(0, 4, Ordering::SeqCst, Ordering::SeqCst)
@@ -237,6 +318,9 @@ impl Workspace {
             destination,
             base,
             sources,
+            targets,
+            replacements,
+            storage: storage.cloned(),
             activity: self.activity.clone(),
         })
     }
@@ -290,7 +374,8 @@ impl IncomingMove {
             targets: vec![],
             error: None,
         };
-        for source in &self.sources {
+        for (index, source) in self.sources.iter().enumerate() {
+            let target = &self.targets[index];
             let moved = (|| -> Result<()> {
                 if security::project_identity(&self.project)? != self.scope
                     || security::identity_of_dir(
@@ -324,12 +409,27 @@ impl IncomingMove {
                         "The destination folder moved or changed; remaining sources were retained",
                     ));
                 }
-                crate::files::rename_noreplace(
-                    &source.parent,
-                    &source.leaf,
-                    &self.destination,
-                    &source.leaf,
-                )?;
+                if let Some(fingerprint) = &self.replacements[index] {
+                    crate::files::rename_with_recovery(
+                        &source.parent,
+                        &source.leaf,
+                        &self.destination,
+                        target,
+                        &self.scope,
+                        &self.base.join(target),
+                        self.storage
+                            .as_ref()
+                            .expect("validated replacement recovery"),
+                        fingerprint,
+                    )?;
+                } else {
+                    crate::files::rename_noreplace(
+                        &source.parent,
+                        &source.leaf,
+                        &self.destination,
+                        target,
+                    )?;
+                }
                 Ok(())
             })();
             if let Err(error) = moved {
@@ -337,7 +437,7 @@ impl IncomingMove {
                 break;
             }
             result.sources.push(source.absolute.clone());
-            result.targets.push(self.base.join(&source.leaf));
+            result.targets.push(self.base.join(target));
             #[cfg(unix)]
             if source
                 .parent

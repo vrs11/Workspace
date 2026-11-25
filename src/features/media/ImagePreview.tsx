@@ -236,6 +236,7 @@ export default function ImagePreview({
             window.removeEventListener("lostpointercapture", up, true);
             window.removeEventListener("blur", finish);
             window.removeEventListener("pagehide", finish);
+            document.removeEventListener("visibilitychange", visibility);
             window.removeEventListener("keydown", key, true);
             cancelDrag.current = undefined;
             if (element.hasPointerCapture?.(id))
@@ -243,7 +244,7 @@ export default function ImagePreview({
           };
           const move = (event: PointerEvent) => {
             if (event.pointerId !== id) return;
-            if (event.buttons === 0) {
+            if (!(event.buttons & 1)) {
               finish();
               return;
             }
@@ -260,6 +261,9 @@ export default function ImagePreview({
           const key = (event: KeyboardEvent) => {
             if (event.key === "Escape") finish();
           };
+          const visibility = () => {
+            if (document.hidden) finish();
+          };
           cancelDrag.current = finish;
           window.addEventListener("pointermove", move, true);
           window.addEventListener("pointerup", up, true);
@@ -267,6 +271,7 @@ export default function ImagePreview({
           window.addEventListener("lostpointercapture", up, true);
           window.addEventListener("blur", finish);
           window.addEventListener("pagehide", finish);
+          document.addEventListener("visibilitychange", visibility);
           window.addEventListener("keydown", key, true);
           try {
             element.setPointerCapture(id);

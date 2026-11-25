@@ -1,3 +1,4 @@
+import type { MonacoApi } from "./monaco";
 import type * as Monaco from "monaco-editor";
 import { KeybindingsRegistry } from "monaco-editor/platform/keybinding/common/keybindingsRegistry.js";
 import { IKeybindingService } from "monaco-editor/platform/keybinding/common/keybinding.js";
@@ -12,7 +13,7 @@ import {
   type Shortcut,
 } from "../../shared/keymap";
 
-export function encodeShortcut(monaco: typeof Monaco, binding: string): number {
+export function encodeShortcut(monaco: MonacoApi, binding: string): number {
   const strokes = normalizeShortcut(binding).split(" ");
   if (strokes.length > 2)
     throw new Error("A shortcut can have one key stroke or a two-step chord.");
@@ -61,7 +62,7 @@ export function encodeShortcut(monaco: typeof Monaco, binding: string): number {
     ? monaco.KeyMod.chord(encode(strokes[0]), encode(strokes[1]))
     : encode(strokes[0]);
 }
-export function actionBindings(monaco: typeof Monaco, id: string): number[] {
+export function actionBindings(monaco: MonacoApi, id: string): number[] {
   try {
     return bindingsFor(id).map((key) => encodeShortcut(monaco, key));
   } catch (error) {
@@ -112,7 +113,7 @@ export function editorShortcuts(): Shortcut[] {
   defaultRows = [...rows.values()];
   return defaultRows;
 }
-export function installEditorKeymap(monaco: typeof Monaco) {
+export function installEditorKeymap(monaco: MonacoApi) {
   let active: Monaco.IDisposable | undefined;
   const update = () => {
     active?.dispose();

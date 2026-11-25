@@ -59,6 +59,7 @@ export async function installFileDrops(open: (drop: FileDrop) => void) {
         if (payload.phase === "drop") {
           // Capture the selection before the OS drag-end callback clears it.
           if (
+            !target?.closest(".terminal-surface") &&
             target?.closest(
               ".editor-area, .split-editor, .welcome:not(.startup-repair)",
             )
@@ -108,11 +109,19 @@ export function armFileDrag(event: PointerEvent, start: () => void) {
     y = event.clientY;
   const clear = () => {
     window.removeEventListener("pointermove", move, true);
-    window.removeEventListener("pointerup", clear, true);
-    window.removeEventListener("pointercancel", clear, true);
+    window.removeEventListener("pointerup", end, true);
+    window.removeEventListener("pointercancel", end, true);
+    window.removeEventListener("lostpointercapture", end, true);
     window.removeEventListener("blur", clear);
     window.removeEventListener("pagehide", clear);
     window.removeEventListener("keydown", key, true);
+    document.removeEventListener("visibilitychange", visibility);
+  };
+  const end = (event: PointerEvent) => {
+    if (event.pointerId === pointer) clear();
+  };
+  const visibility = () => {
+    if (document.hidden) clear();
   };
   const key = (e: KeyboardEvent) => {
     if (e.key === "Escape") clear();
@@ -129,10 +138,12 @@ export function armFileDrag(event: PointerEvent, start: () => void) {
     start();
   };
   window.addEventListener("pointermove", move, true);
-  window.addEventListener("pointerup", clear, true);
-  window.addEventListener("pointercancel", clear, true);
+  window.addEventListener("pointerup", end, true);
+  window.addEventListener("pointercancel", end, true);
+  window.addEventListener("lostpointercapture", end, true);
   window.addEventListener("blur", clear);
   window.addEventListener("pagehide", clear);
   window.addEventListener("keydown", key, true);
+  document.addEventListener("visibilitychange", visibility);
   return clear;
 }

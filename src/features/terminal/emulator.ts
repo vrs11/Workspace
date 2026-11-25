@@ -1,12 +1,20 @@
 import { terminalGraphics } from "./graphics";
-import { shortcutMatches } from "../../shared/keymap";
+import { dispatchCommand, shortcutMatches } from "../../shared/keymap";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import type { Settings, TerminalInfo } from "../../generated/protocol";
 import { call, rpc, errorText } from "../../shared/ipc/client";
+import {
+  readTerminal,
+  writeTerminal,
+  terminalInfoChanged,
+} from "../../shared/ipc/terminal";
 import { notice, reportError } from "../../shared/state/store";
-import { registerSelectionReader } from "../../shared/selection";
+import { installTerminalSelection } from "./selection";
+import { installTerminalFileDrops } from "./fileDrop";
+import { terminalOutput } from "./output";
+import { installTerminalPointerRecovery } from "./pointer";
 export type Renderer = {
   host: HTMLDivElement;
   term: Terminal;
@@ -46,9 +54,11 @@ export async function createRenderer(
   term.loadAddon(fit);
   term.loadAddon(search);
   term.open(host);
-  const stopSelection = registerSelectionReader(() =>
-    host.contains(document.activeElement) ? term.getSelection() : null,
+  const stopSelection = installTerminalSelection(host, term, (query) =>
+    dispatchCommand("app.quickOpen", query),
   );
+  const stopPointerRecovery = installTerminalPointerRecovery(host);
+  const output = terminalOutput((data, done) => term.write(data, done));
   const graphics = terminalGraphics(term, host);
   const base = { scope: initial.scope, id: initial.id, token };
   let disposed = false;
@@ -70,12 +80,7 @@ export async function createRenderer(
       while (input.length && !disposed && !inputFailed) {
         const data = input[0];
         try {
-          await rpc({
-            type: "terminalWrite",
-            ...base,
-            sequence,
-            data: Array.from(data),
-          });
+          await writeTerminal(base, sequence, data);
           sequence++;
           input.shift();
           queuedBytes -= data.length;
@@ -107,7 +112,7 @@ export async function createRenderer(
       return;
     }
     for (let offset = 0; offset < bytes.length; offset += 8192)
-      input.push(bytes.slice(offset, offset + 8192));
+      input.push(bytes.subarray(offset, offset + 8192));
     queuedBytes += bytes.length;
     void drain();
   };
@@ -129,6 +134,18 @@ export async function createRenderer(
     term.paste(text); // xterm applies the program's bracketed-paste mode.
     term.focus();
   };
+  const stopFileDrops = installTerminalFileDrops(
+    host,
+    initial.scope,
+    paste,
+    () =>
+      !disposed &&
+      !initial.exited &&
+      !initial.error &&
+      !isClosing() &&
+      !host.closest("[hidden], .minimized-pane") &&
+      !!host.getClientRects().length,
+  );
   const onPaste = (e: ClipboardEvent) => {
     const text = e.clipboardData?.getData("text/plain");
     if (text === undefined) return;
@@ -200,7 +217,10 @@ export async function createRenderer(
     },
     dispose: () => {
       disposed = true;
+      stopPointerRecovery();
+      output.dispose();
       stopSelection();
+      stopFileDrops();
       input.length = 0;
       host.removeEventListener("paste", onPaste, true);
       data.dispose();
@@ -218,17 +238,11 @@ export async function createRenderer(
   void (async () => {
     try {
       while (!disposed) {
-        const { chunk } = await call(
-          { type: "terminalRead", ...base },
-          "terminalData",
-        );
+        const chunk = await readTerminal(base);
         if (disposed) break;
-        if (chunk.data.length)
-          await new Promise<void>((resolve) =>
-            term.write(new Uint8Array(chunk.data), resolve),
-          );
-        const changed =
-          JSON.stringify(result.info) !== JSON.stringify(chunk.info);
+        await output.write(chunk.data);
+        if (disposed) break;
+        const changed = terminalInfoChanged(result.info, chunk.info);
         result.info = chunk.info;
         initial = chunk.info;
         if (changed) {

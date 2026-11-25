@@ -1,5 +1,10 @@
 import { useApp, notice } from "./state/store";
 import { doubleShiftGesture } from "./doubleShift";
+import { selectedFileQuery } from "./selection";
+import { activeAppModal } from "./components/appModal";
+export type WorkspaceCommandEvent = CustomEvent<string> & {
+  selectionQuery?: string;
+};
 export type ShortcutScope =
   "Workspace" | "Editor" | "Diff" | "Terminal" | "Explorer" | "Git" | "Media";
 export type Shortcut = {
@@ -420,11 +425,14 @@ export function shortcutMatches(event: KeyboardEvent, id: string) {
     stroke !== null && safeBindingsFor(id).some((value) => value === stroke)
   );
 }
-export function dispatchCommand(id: string) {
-  const event = new CustomEvent("workspace-command", {
-    detail: id,
-    cancelable: true,
-  });
+export function dispatchCommand(id: string, selectionQuery?: string) {
+  const event = Object.assign(
+    new CustomEvent("workspace-command", {
+      detail: id,
+      cancelable: true,
+    }),
+    { selectionQuery },
+  );
   if (window.dispatchEvent(event))
     notice(
       "This action is unavailable in the current view. Open its tool window or select an item first.",
@@ -444,10 +452,7 @@ export function installShortcutRouter() {
   const tap = (event: KeyboardEvent) => {
     const target = event.target as HTMLElement | null;
     if (
-      event.defaultPrevented ||
-      target?.closest(
-        '.dialog-content, [role="menu"], [data-keymap-recorder]',
-      ) ||
+      target?.closest(".dialog-content, [data-keymap-recorder]") ||
       document.querySelector('.dialog-content[role="dialog"]')
     ) {
       doubleShift.reset();
@@ -462,8 +467,10 @@ export function installShortcutRouter() {
     if (item) {
       event.preventDefault();
       event.stopImmediatePropagation();
+      // Read the visible selection now, before opening the picker moves focus.
+      const query = selectedFileQuery();
       reset();
-      dispatchCommand(item.id);
+      dispatchCommand(item.id, query);
     }
   };
   const handler = (event: KeyboardEvent) => {
@@ -481,7 +488,10 @@ export function installShortcutRouter() {
     if (event.defaultPrevented) return;
     const target = event.target as HTMLElement | null;
     if (
-      target?.closest('.dialog-content, [role="menu"], [data-keymap-recorder]')
+      target?.closest(
+        '.dialog-content, [role="menu"], [data-keymap-recorder]',
+      ) ||
+      activeAppModal()
     ) {
       reset();
       return;

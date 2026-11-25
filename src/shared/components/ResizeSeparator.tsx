@@ -37,6 +37,7 @@ export function ResizeSeparator({ className }: { className: string }) {
       win.removeEventListener("keydown", key, true);
       win.removeEventListener("blur", abort);
       win.removeEventListener("pagehide", abort);
+      doc.removeEventListener("visibilitychange", visibility);
       if (cancel.current === abort) cancel.current = undefined;
       if (cancelActiveResize === abort) cancelActiveResize = undefined;
       if (cancelled) {
@@ -60,7 +61,10 @@ export function ResizeSeparator({ className }: { className: string }) {
       if (event.pointerId === pointerId) finish(true);
     };
     const move = (event: PointerEvent) => {
-      if (event.pointerId === pointerId && event.buttons === 0) finish(true);
+      if (event.pointerId === pointerId && !(event.buttons & 1)) finish(true);
+    };
+    const visibility = () => {
+      if (doc.hidden) abort();
     };
     const key = (event: KeyboardEvent) => {
       if (event.key === "Escape") finish(true);
@@ -75,6 +79,7 @@ export function ResizeSeparator({ className }: { className: string }) {
     win.addEventListener("keydown", key, true);
     win.addEventListener("blur", abort);
     win.addEventListener("pagehide", abort);
+    doc.addEventListener("visibilitychange", visibility);
     // Capture on DOWN, before the first move can be consumed by Monaco. Waiting
     // until document-bubble pointermove lets the editor prevent resizing entirely.
     try {

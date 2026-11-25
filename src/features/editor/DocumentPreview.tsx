@@ -5,7 +5,8 @@ import { useApp, reportError } from "../../shared/state/store";
 import { models, loadDocument } from "./models";
 import { useDockVisible } from "../workspace/DockWorkspace";
 import { PREVIEW_LIMIT, type PreviewFormat } from "./previewFormat";
-import { sanitizePreview } from "./previewSanitizer";
+import { createPreviewDocument } from "./previewDocument";
+import type { PreviewReply } from "./previewProtocol";
 import previewStyle from "./preview.css?inline";
 import PreviewWorker from "./preview.worker?worker";
 
@@ -39,6 +40,7 @@ export default function DocumentPreview({
     const style = document.createElement("style");
     style.textContent = previewStyle;
     const article = document.createElement("article");
+    const preview = createPreviewDocument(article);
     root.replaceChildren(style, article);
     let gone = false,
       running = false,
@@ -47,20 +49,28 @@ export default function DocumentPreview({
     let worker: Worker | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
-    const leases = new Set<string>();
+    type ImageLease = { token: string; url: string };
+    const leases = new Map<string, ImageLease>();
+    const pendingImages = new Map<string, Promise<ImageLease>>();
+    let wantedImages = new Set<string>();
+    let imageEpoch = 0;
     const valid = () =>
       !gone &&
       useApp.getState().project?.id === scope &&
       models.get(entry)?.model === model;
     const release = (token: string) => {
-      leases.delete(token);
       if (useApp.getState().project?.id === scope)
         void rpc({ type: "closeMedia", scope, token }).catch(() => {});
     };
     const clearImages = () => {
-      for (const token of leases) release(token);
+      imageEpoch++;
+      wantedImages.clear();
+      pendingImages.clear();
+      for (const { token } of leases.values()) release(token);
+      leases.clear();
     };
     const imageNote = (image: HTMLImageElement, message: string) => {
+      preview.invalidate(image);
       const note = document.createElement("span");
       note.className = "preview-image-note";
       note.textContent = `${image.alt ? `${image.alt} — ` : ""}${message}`;
@@ -80,26 +90,49 @@ export default function DocumentPreview({
         }
         sources.set(href, [...(sources.get(href) ?? []), image]);
       }
+      wantedImages = new Set(sources.keys());
+      for (const [href, lease] of leases) {
+        if (!wantedImages.has(href)) {
+          release(lease.token);
+          leases.delete(href);
+        }
+      }
       for (const [href, nodes] of sources) {
         if (!valid() || generation !== version) return;
         try {
-          const response = await call(
-            { type: "previewImage", scope, document: entry, href },
-            "media",
-          );
-          const token = response.media.token;
-          if (!valid() || generation !== version) {
-            release(token);
-            return;
+          let lease = leases.get(href);
+          if (!lease) {
+            let pending = pendingImages.get(href);
+            if (!pending) {
+              const epoch = imageEpoch;
+              pending = call(
+                { type: "previewImage", scope, document: entry, href },
+                "media",
+              )
+                .then(({ media }) => {
+                  const value = {
+                    token: media.token,
+                    url: `${convertFileSrc("", "workspace-media")}${scope}/${media.token}`,
+                  };
+                  if (valid() && imageEpoch === epoch && wantedImages.has(href))
+                    leases.set(href, value);
+                  else release(value.token);
+                  return value;
+                })
+                .finally(() => {
+                  if (pendingImages.get(href) === pending)
+                    pendingImages.delete(href);
+                });
+              pendingImages.set(href, pending);
+            }
+            lease = await pending;
           }
-          leases.add(token);
+          if (!valid() || generation !== version) return;
           for (const image of nodes) {
-            image.src = `${convertFileSrc("", "workspace-media")}${scope}/${token}`;
-            image.addEventListener(
-              "error",
-              () => imageNote(image, "Image could not be decoded"),
-              { once: true },
-            );
+            if (image.getAttribute("src") === lease.url) continue;
+            image.src = lease.url;
+            image.onerror = () =>
+              imageNote(image, "Image could not be decoded");
           }
         } catch (error) {
           if (valid() && generation === version)
@@ -107,12 +140,10 @@ export default function DocumentPreview({
         }
       }
     };
-    const show = (html: string) => {
-      const fragment = sanitizePreview(html);
-      clearImages();
+    const show = (reply: PreviewReply) => {
       generation++;
       const scroll = host.parentElement?.scrollTop ?? 0;
-      article.replaceChildren(fragment);
+      preview.apply(reply);
       if (host.parentElement) host.parentElement.scrollTop = scroll;
       setStatus("");
       void images(generation);
@@ -124,14 +155,14 @@ export default function DocumentPreview({
         return;
       }
       if (model.getValueLength() > PREVIEW_LIMIT) {
-        article.replaceChildren();
+        preview.clear();
         clearImages();
         setStatus(
           "Rendered preview supports files up to 1 MiB. Use Code mode for the full file.",
         );
         return;
       }
-      setStatus("Rendering…");
+      if (!article.hasChildNodes()) setStatus("Rendering…");
       queued = false;
       running = true;
       try {
@@ -141,19 +172,20 @@ export default function DocumentPreview({
         setStatus(`Could not start the preview: ${errorText(error)}`);
         return;
       }
-      worker.onmessage = (
-        event: MessageEvent<{ version: number; html?: string; error?: string }>,
-      ) => {
+      worker.onmessage = (event: MessageEvent<PreviewReply>) => {
         clearTimeout(deadline);
         running = false;
         if (!valid()) return;
         if (event.data.version === model.getVersionId()) {
           try {
-            if (event.data.error || typeof event.data.html !== "string")
+            if (
+              event.data.error ||
+              (!event.data.patch && typeof event.data.html !== "string")
+            )
               throw new Error(
                 event.data.error || "Could not render this document.",
               );
-            show(event.data.html);
+            show(event.data);
           } catch (error) {
             setStatus(errorText(error));
           }
@@ -183,6 +215,7 @@ export default function DocumentPreview({
       try {
         worker.postMessage({
           version: model.getVersionId(),
+          baseVersion: preview.version,
           text: model.getValue(),
           format,
         });
@@ -236,6 +269,16 @@ export default function DocumentPreview({
       })().catch(reportError);
     };
     root.addEventListener("click", click);
+    const refreshImages = () => {
+      if (!valid()) return;
+      generation++;
+      preview.refresh();
+      clearImages();
+      for (const image of article.querySelectorAll("img"))
+        image.removeAttribute("src");
+      void images(generation);
+    };
+    window.addEventListener("workspace-refresh", refreshImages);
     render();
     return () => {
       gone = true;
@@ -246,6 +289,7 @@ export default function DocumentPreview({
       worker?.terminate();
       clearImages();
       root.removeEventListener("click", click);
+      window.removeEventListener("workspace-refresh", refreshImages);
       root.replaceChildren();
     };
   }, [entry, format, scope, visible, retry]);

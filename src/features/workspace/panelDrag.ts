@@ -50,6 +50,7 @@ export function beginPanelDrag(
     win.removeEventListener("keydown", key, true);
     win.removeEventListener("blur", cancel);
     win.removeEventListener("pagehide", cancel);
+    doc.removeEventListener("visibilitychange", visibility);
     delete workspace.dataset.panelDragging;
     if (handle.hasPointerCapture?.(id)) handle.releasePointerCapture(id);
     callbacks.finish(drop);
@@ -57,7 +58,7 @@ export function beginPanelDrag(
   const cancel = () => finish(null);
   const move = (next: PointerEvent) => {
     if (next.pointerId !== id) return;
-    if (next.buttons === 0 || !handle.isConnected) return cancel();
+    if (!(next.buttons & 1) || !handle.isConnected) return cancel();
     if (!active) {
       if (
         Math.hypot(next.clientX - event.clientX, next.clientY - event.clientY) <
@@ -89,6 +90,9 @@ export function beginPanelDrag(
       cancel();
     }
   };
+  const visibility = () => {
+    if (doc.hidden) cancel();
+  };
   // Suppress text selection/native HTML dragging only for this grip gesture.
   event.preventDefault();
   win.addEventListener("pointermove", move, true);
@@ -98,6 +102,7 @@ export function beginPanelDrag(
   win.addEventListener("keydown", key, true);
   win.addEventListener("blur", cancel);
   win.addEventListener("pagehide", cancel);
+  doc.addEventListener("visibilitychange", visibility);
   try {
     handle.setPointerCapture(id);
   } catch (error) {

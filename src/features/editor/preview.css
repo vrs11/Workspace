@@ -1,5 +1,7 @@
 :host {
   display: block;
+  -webkit-user-select: text;
+  user-select: text;
   color: inherit;
   font:
     14px/1.6 system-ui,
@@ -10,6 +12,12 @@ article {
   max-width: 960px;
   margin: 0 auto;
   padding: 20px 28px 56px;
+}
+[data-preview-block] {
+  display: contents;
+}
+[data-preview-block]:not(:first-child) > :is(h1, h2):first-child {
+  margin-top: 1.2em;
 }
 h1,
 h2,

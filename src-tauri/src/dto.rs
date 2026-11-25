@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum FileConflictPolicy {
+    #[default]
+    Reject,
+    KeepBoth,
+    Replace,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -69,6 +78,10 @@ pub struct Settings {
     pub editor_soft_wrap: bool,
     #[serde(default = "enabled")]
     pub editor_line_numbers: bool,
+    #[serde(default)]
+    pub quick_open_regex: bool,
+    #[serde(default)]
+    pub quick_open_ignored: bool,
     pub recent: Vec<Project>,
     #[serde(default)]
     pub shell: Option<String>,
@@ -373,6 +386,10 @@ pub enum Request {
         soft_wrap: Option<bool>,
         line_numbers: Option<bool>,
     },
+    QuickOpenOptions {
+        regex: Option<bool>,
+        ignored: Option<bool>,
+    },
     PickExecutable {
         tool: String,
     },
@@ -400,8 +417,15 @@ pub enum Request {
         scope: String,
         offer: String,
         parent: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        conflict: Option<FileConflictPolicy>,
     },
     OpenDroppedFiles {
+        scope: String,
+        offer: String,
+    },
+    DroppedFilePaths {
         scope: String,
         offer: String,
     },
@@ -504,6 +528,9 @@ pub enum Request {
         scope: String,
         entry: String,
         parent: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        conflict: Option<FileConflictPolicy>,
     },
     Delete {
         scope: String,
@@ -848,6 +875,7 @@ pub fn export_types() -> String {
         TerminalInfo::decl(),
         TerminalChunk::decl(),
         Entry::decl(),
+        FileConflictPolicy::decl(),
         FilePathKind::decl(),
         MetadataWarning::decl(),
         Document::decl(),

@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone)]
 pub struct Storage {
     pub root: PathBuf,
     pub(crate) recovery_gate: std::sync::Arc<std::sync::Mutex<()>>,

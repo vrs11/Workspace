@@ -57,6 +57,9 @@ const child = spawn(
       AW_DESKTOP_LAUNCH_ONLY: process.argv.includes("--launch") ? "1" : "0",
       AW_DESKTOP_INTEROP_ONLY: process.argv.includes("--interop") ? "1" : "0",
       AW_DESKTOP_FILES_ONLY: process.argv.includes("--files") ? "1" : "0",
+      AW_DESKTOP_TERMINAL_DROP_ONLY: process.argv.includes("--terminal-drop")
+        ? "1"
+        : "0",
       AW_DESKTOP_EXPLORER_ONLY: process.argv.includes("--explorer") ? "1" : "0",
       AW_DESKTOP_FEATURES_ONLY: process.argv.includes("--features") ? "1" : "0",
       AW_DESKTOP_EDITOR_ONLY: process.argv.includes("--editor") ? "1" : "0",
@@ -66,9 +69,19 @@ const child = spawn(
       AW_DESKTOP_INTERACTION_ONLY: process.argv.includes("--interaction")
         ? "1"
         : "0",
-      AW_DESKTOP_PERFORMANCE_ONLY: process.argv.includes("--performance")
+      AW_DESKTOP_PERFORMANCE_ONLY:
+        process.argv.includes("--performance") ||
+        process.argv.includes("--open-performance") ||
+        process.argv.includes("--typing-performance")
+          ? "1"
+          : "0",
+      AW_PERF_OPEN_ONLY: process.argv.includes("--open-performance")
         ? "1"
-        : "0",
+        : (process.env.AW_PERF_OPEN_ONLY ?? "0"),
+      AW_PERF_TYPING_ONLY: process.argv.includes("--typing-performance")
+        ? "1"
+        : (process.env.AW_PERF_TYPING_ONLY ?? "0"),
+      AW_DESKTOP_MEMORY_ONLY: process.argv.includes("--memory") ? "1" : "0",
     },
     detached: process.platform !== "win32",
   },

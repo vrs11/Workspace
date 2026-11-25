@@ -291,7 +291,7 @@ fn copy_fingerprint(parent: &Dir, leaf: &Path) -> Result<(String, bool)> {
         ))
     }
 }
-fn copy_name(original: &Path, number: usize, directory: bool) -> PathBuf {
+pub(crate) fn copy_name(original: &Path, number: usize, directory: bool) -> PathBuf {
     if number == 0 {
         return original.into();
     }

@@ -54,6 +54,39 @@ impl FileTransfers {
         })?;
         Ok(offers.remove(index).expect("located offer").paths)
     }
+    /// Resolve only this window's single-use OS offer. No files are opened,
+    /// registered, moved or copied to paste their paths into a terminal.
+    pub fn path_text(&self, id: &str) -> Result<String> {
+        let mut text = String::new();
+        for path in self.take(id)? {
+            if !path.is_absolute() {
+                return Err(AppError::new(
+                    "unsafePath",
+                    "Drop ordinary local files with absolute paths.",
+                ));
+            }
+            let path = path.to_str().ok_or_else(|| {
+                AppError::new(
+                    "encoding",
+                    "This filename cannot be represented as terminal text.",
+                )
+            })?;
+            if path.chars().any(char::is_control) {
+                return Err(AppError::new(
+                    "unsupported",
+                    "This filename contains control characters and cannot be pasted into a terminal. Rename the file first.",
+                ));
+            }
+            if !text.is_empty() {
+                text.push_str(", ");
+            }
+            if text.len() + path.len() > 1024 * 1024 {
+                return Err(AppError::limit());
+            }
+            text.push_str(path);
+        }
+        Ok(text)
+    }
 }
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,5 +230,42 @@ mod tests {
         offers.0.lock().unwrap().back_mut().unwrap().created =
             Instant::now() - Duration::from_secs(121);
         assert!(offers.take(&stale).is_err());
+    }
+    #[test]
+    fn path_text_uses_only_own_os_offer_in_order_without_opening_files() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("é a.txt");
+        let b = root.path().join("b, file.txt");
+        let offers = FileTransfers::default();
+        let id = offers.offer(vec![a.clone(), b.clone()]).unwrap();
+        assert!(FileTransfers::default().path_text(&id).is_err());
+        assert_eq!(
+            offers.path_text(&id).unwrap(),
+            format!("{}, {}", a.display(), b.display())
+        );
+        assert!(!a.exists() && !b.exists());
+        assert!(offers.path_text(&id).is_err());
+        assert!(offers.path_text("forged").is_err());
+    }
+    #[test]
+    fn path_text_refuses_invalid_or_oversized_paths_without_partial_text() {
+        let root = tempfile::tempdir().unwrap();
+        let offers = FileTransfers::default();
+        for bad in [
+            PathBuf::from("relative"),
+            root.path().join("file\ncommand"),
+            root.path().join("x".repeat(1024 * 1024)),
+        ] {
+            let id = offers.offer(vec![root.path().join("valid"), bad]).unwrap();
+            assert!(offers.path_text(&id).is_err());
+            assert!(offers.take(&id).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = root.path().join(std::ffi::OsString::from_vec(vec![0xff]));
+            let id = offers.offer(vec![bad]).unwrap();
+            assert!(offers.path_text(&id).is_err());
+        }
     }
 }

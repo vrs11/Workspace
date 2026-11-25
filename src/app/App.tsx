@@ -20,6 +20,7 @@ import {
 } from "../shared/state/workspaceSelectors";
 import { installShortcutRouter, shortcutLabel } from "../shared/keymap";
 import { selectedFileQuery } from "../shared/selection";
+import type { WorkspaceCommandEvent } from "../shared/keymap";
 import { ModalContent } from "../shared/components/ModalContent";
 import {
   useCallback,
@@ -144,8 +145,8 @@ export default function App() {
   const [startupIssue, setStartupIssue] = useState<string | null>(null);
   const [palette, setPalette] = useState<"commands" | "files" | null>(null);
   const [fileQuery, setFileQuery] = useState("");
-  const openQuickOpen = useCallback(() => {
-    setFileQuery(selectedFileQuery());
+  const openQuickOpen = useCallback((query?: string) => {
+    setFileQuery(query ?? selectedFileQuery());
     setPalette("files");
   }, []);
   const [commandFilter, setCommandFilter] = useState("");
@@ -754,7 +755,7 @@ export default function App() {
           void perform(() => call({ type: "quitApplication" }, "ok"));
           break;
         case "app.quickOpen":
-          openQuickOpen();
+          openQuickOpen((event as WorkspaceCommandEvent).selectionQuery);
           break;
         case "app.commandPalette":
           setPalette("commands");
@@ -1044,7 +1045,7 @@ export default function App() {
           ))}
         </select>
         <div className="header-spacer" />
-        <button onClick={openQuickOpen} disabled={!state.project}>
+        <button onClick={() => openQuickOpen()} disabled={!state.project}>
           <Search size={15} />
           Quick open <kbd>{shortcutLabel("app.quickOpen")}</kbd>
         </button>
@@ -1469,7 +1470,7 @@ export default function App() {
                               >
                                 Open terminal
                               </button>
-                              <button onClick={openQuickOpen}>
+                              <button onClick={() => openQuickOpen()}>
                                 Quick open
                               </button>
                             </div>
@@ -1563,6 +1564,7 @@ export default function App() {
                 names
                 initialQuery={fileQuery}
                 onOpened={() => setPalette(null)}
+                onClose={() => setPalette(null)}
               />
             ) : (
               <>
