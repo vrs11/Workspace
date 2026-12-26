@@ -128,6 +128,13 @@ mod tests {
 }
 
 pub(super) async fn operation(state: Arc<AppState>, request: Request) -> Result<Response> {
+    operation_with_environment(state, request, Vec::new()).await
+}
+pub(super) async fn operation_with_environment(
+    state: Arc<AppState>,
+    request: Request,
+    environment: Vec<(String, String)>,
+) -> Result<Response> {
     let context = state.terminal_context.clone();
     let preferences = state.preferences.clone();
     let closing = state.closing.clone();
@@ -184,12 +191,13 @@ pub(super) async fn operation(state: Arc<AppState>, request: Request) -> Result<
         }
         match request {
             Request::TerminalOpen { scope, cols, rows } => {
-                let (info, token) = terminals.open(
+                let (info, token) = terminals.open_with_environment(
                     &scope,
                     Path::new(&project.root),
                     cols,
                     rows,
                     &preferences.snapshot()?.settings,
+                    &environment,
                 )?;
                 Ok(Response::Terminal { info, token })
             }

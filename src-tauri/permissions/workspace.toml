@@ -12,3 +12,8 @@ commands.allow = ["subscribe"]
 identifier = "allow-terminal-io"
 description = "Binary terminal transport; shares window, scope, trust and attachment validation with dispatch."
 commands.allow = ["terminal_read", "terminal_write"]
+
+[[permission]]
+identifier = "allow-agent-control"
+description = "Claim and acknowledge native-created editor requests in the owning project window."
+commands.allow = ["agent_claim", "agent_reply"]

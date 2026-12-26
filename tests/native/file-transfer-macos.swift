@@ -10,7 +10,7 @@ let arguments = CommandLine.arguments
 if arguments.count == 2 && arguments[1] == "geometry" {
     output(["primaryTop": NSScreen.screens[0].frame.maxY, "cgHeight": CGDisplayPixelsHigh(CGMainDisplayID()), "cgBoundsHeight": CGDisplayBounds(CGMainDisplayID()).height, "screens": NSScreen.screens.map { ["x": $0.frame.minX, "y": $0.frame.minY, "width": $0.frame.width, "height": $0.frame.height] }]); exit(0)
 }
-if arguments.count == 6 && arguments[1] == "drag" {
+if arguments.count == 6 && ["drag", "drag-escape"].contains(arguments[1]) {
     guard AXIsProcessTrusted(), let sx = Double(arguments[2]), let sy = Double(arguments[3]), let tx = Double(arguments[4]), let ty = Double(arguments[5]) else { fatalError("Existing Accessibility permission and coordinates are required") }
     let source = CGEventSource(stateID: .combinedSessionState)
     func post(_ type: CGEventType, _ x: Double, _ y: Double) {
@@ -22,6 +22,10 @@ if arguments.count == 6 && arguments[1] == "drag" {
     for index in 1...45 {
         let ratio = Double(index) / 45
         post(.leftMouseDragged, sx + (tx - sx) * ratio, sy + (ty - sy) * ratio)
+        if arguments[1] == "drag-escape" && index == 40 {
+            CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: true)!.post(tap: .cghidEventTap)
+            CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: false)!.post(tap: .cghidEventTap)
+        }
         Thread.sleep(forTimeInterval: 0.025)
     }
     Thread.sleep(forTimeInterval: 0.25); post(.leftMouseUp, tx, ty)

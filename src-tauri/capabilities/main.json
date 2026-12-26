@@ -9,6 +9,7 @@
     "core:default",
     "allow-dispatch",
     "allow-subscribe",
-    "allow-terminal-io"
+    "allow-terminal-io",
+    "allow-agent-control"
   ]
 }

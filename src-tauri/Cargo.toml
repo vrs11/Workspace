@@ -44,6 +44,7 @@ atomic-write-file = { version = "=0.3.1", features = [] }
 blake3 = { version = "=1.8.7", features = [] }
 uuid = { version = "=1.29.0", features = ["v4", "serde"] }
 tempfile = { version = "=3.27.0", features = [] }
+toml = "=1.1.8"
 
 
 tauri-plugin-wdio = { version = "=1.5.1", optional = true }
@@ -55,7 +56,7 @@ xattr = "=1.6.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSPasteboard", "NSPasteboardItem"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSWindow", "NSResponder", "NSPasteboard", "NSPasteboardItem"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "=0.18.2"

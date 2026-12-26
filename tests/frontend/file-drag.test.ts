@@ -9,6 +9,9 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { rpc } from "../../src/shared/ipc/client";
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/api/webviewWindow", () => ({
+  getCurrentWebviewWindow: () => ({ label: "main" }),
+}));
 vi.mock("../../src/shared/ipc/client", () => ({ rpc: vi.fn() }));
 afterEach(() => vi.restoreAllMocks());
 it("uses normalized client coordinates for OS drop hit testing", () => {
@@ -50,6 +53,7 @@ it("routes editor drops and retains a multi-file selection until native drag end
     type: "startFileDrag",
     scope: "project",
     entries: ["a", "b"],
+    gesture: expect.any(String),
   });
   callbacks.get("workspace-native-file")!({
     payload: { phase: "drop", x: 10, y: 20, offer: "os-offer", folder: null },
@@ -183,3 +187,135 @@ it.each(["hidden", "lostpointercapture"])(
     }
   },
 );
+
+it("Escape cancels a queued file drag, clears hover and ignores its late drop and failure", async () => {
+  const callbacks = new Map<string, (event: { payload: unknown }) => void>();
+  vi.mocked(listen).mockImplementation(async (name, handler) => {
+    callbacks.set(name, handler as (event: { payload: unknown }) => void);
+    return () => {};
+  });
+  const target = document.createElement("div");
+  target.className = "editor-area";
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: () => target,
+  });
+  let reject!: (error: Error) => void;
+  vi.mocked(rpc).mockImplementation((request) =>
+    request.type === "startFileDrag"
+      ? new Promise((_, no) => {
+          reject = no;
+        })
+      : Promise.resolve({ type: "ok" }),
+  );
+  const open = vi.fn(),
+    hover = vi.fn();
+  window.addEventListener("workspace-file-hover", hover);
+  const stop = await installFileDrops(open);
+  try {
+    const operation = startFileDrag("project", [
+      { id: "one", name: "one", path: "one", kind: "file" },
+    ]);
+    const start = vi.mocked(rpc).mock.calls.at(-1)![0];
+    callbacks.get("workspace-native-file")!({
+      payload: { phase: "over", x: 1, y: 1, offer: null, folder: null },
+    });
+    const escape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      cancelable: true,
+    });
+    window.dispatchEvent(escape);
+    expect(escape.defaultPrevented).toBe(true);
+    expect(rpc).toHaveBeenLastCalledWith({
+      type: "cancelFileDrag",
+      scope: "project",
+      gesture: "gesture" in start ? start.gesture : undefined,
+    });
+    expect(
+      (hover.mock.calls.at(-1)![0] as CustomEvent).detail.target,
+    ).toBeNull();
+    callbacks.get("workspace-native-file")!({
+      payload: { phase: "drop", x: 1, y: 1, offer: "stale", folder: null },
+    });
+    expect(open).not.toHaveBeenCalled();
+    reject(new Error("Canceled native launch"));
+    await expect(operation).resolves.toBeUndefined();
+    callbacks.get("workspace-native-file")!({
+      payload: { phase: "enter", x: 1, y: 1, offer: null, folder: null },
+    });
+    callbacks.get("workspace-native-file")!({
+      payload: { phase: "drop", x: 1, y: 1, offer: "fresh", folder: null },
+    });
+    expect(open).toHaveBeenCalledWith(
+      expect.objectContaining({ offer: "fresh", drag: null }),
+    );
+  } finally {
+    stop();
+    window.removeEventListener("workspace-file-hover", hover);
+  }
+});
+
+it("a canceled drag's late end cannot clear a newer file selection", async () => {
+  const callbacks = new Map<string, (event: { payload: unknown }) => void>();
+  vi.mocked(listen).mockImplementation(async (name, handler) => {
+    callbacks.set(name, handler as (event: { payload: unknown }) => void);
+    return () => {};
+  });
+  vi.mocked(rpc).mockResolvedValue({ type: "ok" });
+  const target = document.createElement("div");
+  target.className = "editor-area";
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: () => target,
+  });
+  const open = vi.fn(),
+    stop = await installFileDrops(open);
+  try {
+    await startFileDrag("project", [
+      { id: "old", name: "old", path: "old", kind: "file" },
+    ]);
+    const old = vi.mocked(rpc).mock.calls.at(-1)![0];
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    const entries = [{ id: "new", name: "new", path: "new", kind: "file" }];
+    await startFileDrag("project", entries);
+    callbacks.get("workspace-native-file-end")!({
+      payload: { gesture: "gesture" in old ? old.gesture : undefined },
+    });
+    callbacks.get("workspace-native-file")!({
+      payload: { phase: "drop", x: 1, y: 1, offer: "new", folder: null },
+    });
+    expect(open).toHaveBeenCalledWith(
+      expect.objectContaining({ drag: { scope: "project", entries } }),
+    );
+  } finally {
+    stop();
+  }
+});
+it("reports a real native start failure even if its end callback arrives before the RPC rejects", async () => {
+  const callbacks = new Map<string, (event: { payload: unknown }) => void>();
+  vi.mocked(listen).mockImplementation(async (name, handler) => {
+    callbacks.set(name, handler as (event: { payload: unknown }) => void);
+    return () => {};
+  });
+  let reject!: (error: Error) => void;
+  vi.mocked(rpc).mockImplementation(
+    () =>
+      new Promise((_, no) => {
+        reject = no;
+      }),
+  );
+  const stop = await installFileDrops(vi.fn());
+  try {
+    const operation = startFileDrag("project", [
+      { id: "file", name: "file", path: "file", kind: "file" },
+    ]);
+    const request = vi.mocked(rpc).mock.calls.at(-1)![0];
+    callbacks.get("workspace-native-file-end")!({
+      payload: { gesture: "gesture" in request ? request.gesture : undefined },
+    });
+    reject(new Error("Native drag unavailable"));
+    await expect(operation).rejects.toThrow("Native drag unavailable");
+  } finally {
+    stop();
+  }
+});

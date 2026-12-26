@@ -118,6 +118,7 @@ it("transfers real files through native OS drags, moves/deletes a multi-selectio
               listen(
                 name: string,
                 handler: (event: { payload: unknown }) => void,
+                options?: { target: string },
               ): Promise<unknown>;
             };
           };
@@ -164,8 +165,10 @@ it("transfers real files through native OS drags, moves/deletes a multi-selectio
         "tauri://drag-enter",
         "tauri://drag-drop",
       ])
-        await api.event.listen(name, ({ payload }) =>
-          events.push({ name, payload }),
+        await api.event.listen(
+          name,
+          ({ payload }) => events.push({ name, payload }),
+          { target: "main" },
         );
     });
     await browser.waitUntil(() => text.includes('"ready":true'), {

@@ -448,6 +448,13 @@ pub enum Request {
     StartFileDrag {
         scope: String,
         entries: Vec<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        gesture: Option<String>,
+    },
+    CancelFileDrag {
+        scope: String,
+        gesture: Option<String>,
     },
     OpenFile {
         scope: String,

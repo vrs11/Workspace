@@ -21,6 +21,9 @@ vi.mock("../../src/shared/ipc/client", async (original) => ({
   rpc: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/api/webviewWindow", () => ({
+  getCurrentWebviewWindow: () => ({ label: "main" }),
+}));
 const engine = vi.hoisted(() => ({ paste: vi.fn(), focus: vi.fn() }));
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {

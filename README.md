@@ -1,6 +1,8 @@
 # Workspace
 
-A local desktop workspace using Tauri 2, React, Monaco, installed Git and native PTY terminals. There is no built-in AI integration. Codex CLI, Claude Code and other installed programs run as ordinary user-entered terminal commands, with their own authentication and configuration.
+A local desktop workspace using Tauri 2, React, Monaco, installed Git and native PTY terminals. Codex CLI, Claude Code and other installed programs run as ordinary user-entered terminal commands, with their own authentication and configuration. Codex launched in the integrated terminal also receives window-scoped editor controls through a local MCP bridge.
+
+Open a new terminal in a trusted project, then run `codex` normally. Workspace registers `workspace_editor` in your Codex config (`CODEX_HOME/config.toml` when inherited by Workspace, otherwise `~/.codex/config.toml`), preserving existing settings and retaining a pre-change backup. Its five tools open files (optionally at a line), activate or close existing tabs, reveal/select files or directories in Explorer without switching the editor, and list open tabs with their paths and unsaved state. File paths are project-relative or absolute paths inside that project. Tab IDs from the list can address a particular view. Closing uses the same save handling as the tab close button and reports cancellation or failure. Each terminal receives an ephemeral connection for its own project window; credentials are never written to Codex settings. The MCP entry exposes no tools outside a Workspace terminal. Existing terminals and Codex sessions need to be reopened after upgrading to this integration. Use `/mcp` inside Codex to check the connection. The integration does not install Codex or change its authentication/model settings.
 
 Open a folder, trust it, edit or run a command, inspect visual diffs, stage selected files or Git hunks, review staged changes, commit, and push separately through graphical controls. Git controls do not depend on the terminal. Changes and History share the Git title row. The branch button opens branches; the compact icons refresh/fetch/pull/push, with names in their tooltips. The ⌄ menu contains New branch, Stashes, Save stash and Repository details (path, upstream, author and signing). Working/Staged groups appear only when nonempty and can collapse in a shared file tree. Staging opens the commit composer; its header collapses it without clearing the draft. Commit and push remain separate. Hooks, signing and credential helpers remain active; pull is fast-forward-only.
 
@@ -180,8 +182,21 @@ The default layout has Explorer on the left, a vertical Git pane on the right, a
 
 Use **New** for a file/folder and **Actions** for Rename, Move, Delete or selecting a Git repository. Right-click an entry or press Shift+F10 for its context menu. Click a folder arrow to expand/collapse it; double-clicking the folder also toggles it. New items are created in the selected folder or the selected file’s parent; a new file opens for editing and a new folder is selected and scrolled into view. Duplicate names remain in the dialog for correction, with no overwrite.
 
+A single 28-pixel bottom bar combines folder/project controls, trust and activity,
+editor language, file format, unsaved recovery and cursor position, Quick open
+and Settings. Narrow windows use icon buttons and tooltips for additional details.
+
+The dark theme uses neutral graphite surfaces; the light theme uses soft cloud
+and off-white surfaces. Both share blue interaction accents and coordinated
+editor, diff, terminal and Git status colors. Primary/secondary text, base syntax
+colors and terminal ANSI colors have automated contrast checks; input boundaries
+and focus rings are checked separately. Switch themes in Settings.
+
 In Explorer, single-click to select a file and double-click to open it. Enter
 opens the focused file. Selection and dragging leave closed files closed.
+Escape cancels a pending or active file drag, clears the drop highlight and
+prevents a later mouse release from completing the canceled gesture. A fresh
+drag works normally afterward; pane drags also cancel with Escape.
 
 Right-click an editor tab to close it, the tabs to its left/right, or the other
 tabs. Unsaved changes retain the normal Save/Discard/Cancel decision; Cancel
@@ -205,7 +220,7 @@ view Changes or History and run Git actions for one repository. Explorer shows
 each file’s status in its own repository.
 
 In a trusted Git project, Explorer colors modified files blue, added files green,
-untracked files brown, staged changes teal, renames purple, and conflicts/deletions red.
+untracked files amber, staged changes teal, renames purple, deletions red and conflicts orange.
 Ignored files use the normal text color and show an `I` badge. Folders reflect
 changes inside them; small status badges and tooltips explain the colors. Unsaved
 edits to tracked files turn blue immediately. These indicators work with Git hidden.
@@ -242,6 +257,10 @@ operations keep their existing submission guard.
 If the original project folder moves on the same volume, choose Locate when opening its missing recent entry, or use Locate moved project folder in the command palette. The native folder identity must match; an unrelated folder or copy is refused. Verified relocation preserves scope, trust, recovery, layout and live editor/PTY sessions. Cross-volume moves require a new project scope.
 
 Choose **File → New Window** or use **Cmd+Option+Shift+N / Ctrl+Alt+Shift+N** to open another project window. The shortcut is configurable in Settings. Opening a folder from an existing project offers **New window** (the default) or **This window**. Each window has independent editors, panels and terminals; opening a folder already in use focuses its window. Preferences and recent projects are shared. Closing a window saves/reviews its files and jobs; quitting reviews all remaining project windows in turn. Updates require closing other windows first.
+
+Native file drops, drag completion, editor menu actions and project notifications
+are delivered to their owning window. A drop in one project keeps the file
+selection and notifications in other project windows unchanged.
 
 Launching the executable with a folder path (or `-- <folder>` for a leading hyphen) offers it in a separate project window, reusing an empty welcome window when available. Relative paths use the caller’s working directory. macOS Open With folder events use the same offer. Pending trust/save/credential dialogs finish first; replacing a project in the same window still requires explicit dirty-file and terminal decisions.
 

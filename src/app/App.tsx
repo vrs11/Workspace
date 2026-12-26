@@ -4,7 +4,8 @@ import workspaceIcon1x from "../assets/workspace-icon@1x.png";
 import workspaceIcon3x from "../assets/workspace-icon@3x.png";
 import { installViewResources } from "../features/workspace/viewResources";
 import { chooseCurrentWindow } from "../features/workspace/projectWindow";
-import StatusBar from "./StatusBar";
+import { applyWorkspaceTheme } from "../shared/theme";
+import StatusBar, { WorkspaceStatus } from "./StatusBar";
 import { EditorTabs } from "../features/editor/EditorTabs";
 import { EditorViewMenu } from "../features/editor/EditorViewMenu";
 import {
@@ -14,6 +15,7 @@ import {
 } from "../features/editor/editorCommands";
 import { MetadataWarning } from "../features/editor/MetadataWarning";
 import { createTabCloser } from "../features/editor/tabActions";
+import { installAgentControl } from "../features/agent/control";
 import {
   workspaceSnapshot,
   activeDocumentUi,
@@ -50,6 +52,7 @@ import {
 } from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { listen } from "@tauri-apps/api/event";
+import { listenWindow } from "../shared/ipc/windowEvents";
 import { useApp, perform, notice } from "../shared/state/store";
 import { call, rpc, subscribe, errorText } from "../shared/ipc/client";
 import { coalesceRefresh } from "../shared/state/refresh";
@@ -450,7 +453,7 @@ export default function App() {
         });
       }
     });
-    void listen("folder-requested", () => {
+    void listenWindow("folder-requested", () => {
       void perform(check);
     })
       .then((stop) => {
@@ -466,8 +469,8 @@ export default function App() {
       unlisten?.();
     };
   }, [settingsReady, startupIssue, openProject]);
-  useEffect(() => {
-    document.documentElement.dataset.theme = state.settings?.theme ?? "dark";
+  useLayoutEffect(() => {
+    applyWorkspaceTheme(state.settings?.theme);
   }, [state.settings?.theme]);
   useEffect(() => installAutoSave(), []);
   useEffect(() => {
@@ -498,12 +501,12 @@ export default function App() {
       }),
     );
     void watch(
-      listen<string>("workspace-notice", ({ payload }) => {
+      listenWindow<string>("workspace-notice", ({ payload }) => {
         if (!disposed) notice(payload);
       }),
     );
     void watch(
-      listen<string>("editor-view-command", ({ payload }) => {
+      listenWindow<string>("editor-view-command", ({ payload }) => {
         if (
           !disposed &&
           !document.querySelector('.dialog-content[role="dialog"]')
@@ -514,7 +517,7 @@ export default function App() {
       }),
     );
     void watch(
-      listen<string>("workspace-edit-command", ({ payload }) => {
+      listenWindow<string>("workspace-edit-command", ({ payload }) => {
         if (!disposed && (payload === "copy" || payload === "selectAll"))
           runFocusedEdit(payload);
       }),
@@ -757,6 +760,22 @@ export default function App() {
     [],
   );
   useEffect(() => installShortcutRouter(), []);
+  useEffect(() => {
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void installAgentControl(closeTab)
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else cleanup = unlisten;
+      })
+      .catch((error) =>
+        notice(`Could not connect Codex editor tools: ${errorText(error)}`),
+      );
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [closeTab]);
   useEffect(() => installEditorCommands(), []);
   useEffect(() => {
     const handler = (event: Event) => {
@@ -1056,52 +1075,6 @@ export default function App() {
     );
   return (
     <div className="app-shell">
-      <header className="app-header">
-        <div className="brand">
-          <img
-            className="brand-mark"
-            src={workspaceIcon}
-            srcSet={`${workspaceIcon1x} 1x, ${workspaceIcon} 2x, ${workspaceIcon3x} 3x`}
-            alt="Workspace"
-            width={24}
-            height={24}
-            draggable={false}
-          />
-        </div>
-        <button onClick={() => void perform(() => openProject())}>
-          <FolderOpen size={16} />
-          Open folder
-        </button>
-        <select
-          aria-label="Recent projects"
-          value={state.project?.root ?? ""}
-          onChange={(e) => {
-            if (e.target.value) void perform(() => openProject(e.target.value));
-          }}
-        >
-          <option value="">Recent projects</option>
-          {state.settings?.recent.map((p) => (
-            <option value={p.root} key={p.id}>
-              {p.name} · {p.root}
-            </option>
-          ))}
-        </select>
-        <div className="header-spacer" />
-        <button onClick={() => openQuickOpen()} disabled={!state.project}>
-          <Search size={15} />
-          Quick open <kbd>{shortcutLabel("app.quickOpen")}</kbd>
-        </button>
-        <button
-          aria-label="Command palette"
-          title={`Command palette · ${shortcutLabel("app.commandPalette")}`}
-          onClick={() => setPalette("commands")}
-        >
-          <Command size={16} />
-        </button>
-        <button aria-label="Settings" onClick={() => setSettingsOpen(true)}>
-          <SettingsIcon size={17} />
-        </button>
-      </header>
       <NotificationToast />
       {state.project && !state.project.trusted && (
         <div className="trust-banner">
@@ -1566,7 +1539,76 @@ export default function App() {
           )}
         </div>
       )}
-      <StatusBar />
+      <footer className="app-bar">
+        <div className="brand">
+          <img
+            className="brand-mark"
+            src={workspaceIcon}
+            srcSet={`${workspaceIcon1x} 1x, ${workspaceIcon} 2x, ${workspaceIcon3x} 3x`}
+            alt="Workspace"
+            width={20}
+            height={20}
+            draggable={false}
+          />
+        </div>
+        <button
+          aria-label="Open folder"
+          title="Open folder"
+          onClick={() => void perform(() => openProject())}
+        >
+          <FolderOpen size={16} />
+          <span className="app-bar-button-label">Open folder</span>
+        </button>
+        <select
+          className="project-picker"
+          aria-label="Recent projects"
+          title={
+            state.project
+              ? `${state.project.name} · ${state.project.root}`
+              : "Recent projects"
+          }
+          value={state.project?.root ?? ""}
+          onChange={(e) => {
+            if (e.target.value) void perform(() => openProject(e.target.value));
+          }}
+        >
+          <option value="">Recent projects</option>
+          {state.settings?.recent.map((p) => (
+            <option value={p.root} key={p.id}>
+              {p.name} · {p.root}
+            </option>
+          ))}
+        </select>
+        <WorkspaceStatus />
+        <div className="header-spacer" />
+        <StatusBar />
+        <div className="app-bar-actions">
+          <button
+            aria-label="Quick open"
+            title={`Quick open · ${shortcutLabel("app.quickOpen")}`}
+            onClick={() => openQuickOpen()}
+            disabled={!state.project}
+          >
+            <Search size={15} />
+            <span className="app-bar-button-label">Quick open</span>{" "}
+            <kbd>{shortcutLabel("app.quickOpen")}</kbd>
+          </button>
+          <button
+            aria-label="Command palette"
+            title={`Command palette · ${shortcutLabel("app.commandPalette")}`}
+            onClick={() => setPalette("commands")}
+          >
+            <Command size={16} />
+          </button>
+          <button
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <SettingsIcon size={17} />
+          </button>
+        </div>
+      </footer>
       <Dialog.Root open={settingsOpen} onOpenChange={setSettingsOpen}>
         <Dialog.Portal>
           <Dialog.Overlay className="dialog-overlay" />

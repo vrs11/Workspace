@@ -1,3 +1,4 @@
+import { terminalTheme } from "../../shared/theme";
 import { terminalGraphics } from "./graphics";
 import { dispatchCommand, shortcutMatches } from "../../shared/keymap";
 import { Terminal } from "@xterm/xterm";
@@ -217,18 +218,7 @@ export async function createRenderer(
     update: (s) => {
       term.options.fontSize = s.terminalFontSize;
       term.options.scrollback = s.terminalScrollback;
-      term.options.theme =
-        s.theme === "light"
-          ? {
-              background: "#f7f8fa",
-              foreground: "#24292f",
-              selectionBackground: "#acc5ee",
-            }
-          : {
-              background: "#121619",
-              foreground: "#dce2e4",
-              selectionBackground: "#3c536d",
-            };
+      term.options.theme = terminalTheme(s.theme);
       result.fit();
     },
     dispose: () => {

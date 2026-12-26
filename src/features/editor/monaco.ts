@@ -1,5 +1,6 @@
 import { StandaloneServices } from "monaco-editor/editor/standalone/browser/standaloneServices.js";
 import { installEditorKeymap } from "./keymap";
+import { registerEditorThemes } from "./themes";
 import { registerLanguages } from "./languages";
 import { clipboardService, copyEditor } from "./clipboard";
 import { CopyAction } from "monaco-editor/editor/contrib/clipboard/browser/clipboard.js";
@@ -36,6 +37,7 @@ StandaloneServices.initialize({
       ?.focus();
   }),
 });
+registerEditorThemes(monaco);
 registerLanguages(monaco);
 const copy = CopyAction?.addImplementation(20000, "workspace-clipboard", () => {
   const focused = monaco.editor

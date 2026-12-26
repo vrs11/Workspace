@@ -94,6 +94,7 @@ impl Windows {
         host.maintenance = self.maintenance.clone();
         let closing = host.closing.clone();
         let state = Arc::new(AppState {
+            agent_bridge: Default::default(),
             media_store: host.media_store.clone(),
             terminals: host.terminals.clone(),
             terminal_context: host.terminal_context.clone(),
@@ -398,18 +399,28 @@ pub(crate) fn launch(app: &tauri::AppHandle, path: Option<String>) {
                     .is_ok_and(|c| c.0.is_none())
                 {
                     main.launches.push(path.clone());
-                    let _ = app.emit_to("main", "folder-requested", ());
+                    let _ = crate::window_events::emit(app, "main", "folder-requested", ());
                     focus(app, "main");
                     return;
                 }
             }
         }
     }
+    // Keep an asynchronous launch failure with its initiating window even if
+    // the user focuses another project before the worker finishes.
+    let live_windows = app.webview_windows();
+    let notice_window = live_windows
+        .values()
+        .find(|window| window.is_focused().unwrap_or(false))
+        .map(|w| w.label().to_owned())
+        .or_else(|| live_windows.keys().min().cloned());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Err(error) = open(app.clone(), path, true).await {
             tracing::warn!("Workspace window could not open: {}", error.message);
-            let _ = app.emit("workspace-notice", error.message);
+            if let Some(label) = notice_window {
+                let _ = crate::window_events::emit(&app, &label, "workspace-notice", error.message);
+            }
         }
     });
 }
@@ -510,7 +521,7 @@ pub(crate) fn install_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
             .values()
             .find(|window| window.is_focused().unwrap_or(false))
         {
-            let _ = app.emit_to(window.label(), channel, action);
+            let _ = crate::window_events::emit(app, window.label(), channel, action);
         }
     });
     Ok(())
@@ -569,6 +580,33 @@ mod tests {
             panic!()
         };
         document
+    }
+    #[test]
+    fn canceling_a_queued_drag_never_waits_for_the_host_or_affects_another_scope() {
+        let t = tempfile::tempdir().unwrap();
+        let (root, _) = roots(t.path());
+        let windows = Windows::new(t.path().join("data")).unwrap();
+        let state = windows.register("main").unwrap();
+        let project = open(&state, &root);
+        let locked = state.host.lock().unwrap();
+        let worker_state = state.clone();
+        let scope = project.id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(
+                crate::file_drag::cancel_state(&worker_state, &scope, Some("queued-drag")).is_ok(),
+            )
+            .unwrap();
+        });
+        let canceled = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(locked);
+        worker.join().unwrap();
+        assert_eq!(
+            canceled.unwrap(),
+            true,
+            "Cancellation waited for path preparation"
+        );
+        assert!(crate::file_drag::cancel_state(&state, "other-project", None).is_err());
     }
     #[test]
     fn only_registered_live_windows_can_use_scoped_services_or_os_offers() {

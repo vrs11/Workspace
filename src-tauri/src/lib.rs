@@ -1,3 +1,4 @@
+pub mod agent_bridge;
 pub mod blame;
 pub mod credentials;
 pub mod dock;
@@ -10,6 +11,7 @@ pub mod error;
 pub mod external_files;
 pub mod file_clipboard;
 pub mod file_copy;
+mod file_drag;
 pub mod file_paths;
 pub mod file_transfer;
 pub mod files;
@@ -31,6 +33,7 @@ pub mod storage;
 pub mod terminal;
 mod terminal_ipc;
 pub mod updates;
+mod window_events;
 mod windows;
 #[cfg(windows)]
 pub mod windows_fs;
@@ -117,6 +120,7 @@ pub struct Host {
     closing: Arc<AtomicBool>,
 }
 pub struct AppState {
+    pub(crate) agent_bridge: Mutex<Option<agent_bridge::Session>>,
     pub media_store: Arc<Mutex<std::collections::HashMap<String, (String, media::Preview)>>>,
     pub host: Arc<Mutex<Host>>,
     pub bus: Arc<EventBus>,
@@ -790,6 +794,7 @@ impl Host {
             Request::CopyFiles { .. }
             | Request::PasteFiles { .. }
             | Request::StartFileDrag { .. }
+            | Request::CancelFileDrag { .. }
             | Request::OpenDroppedFiles { .. }
             | Request::DroppedFilePaths { .. }
             | Request::MoveDroppedFiles { .. }
@@ -1611,8 +1616,13 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
             .await
             .map_err(|_| AppError::new("internal", "Pasting files failed"))?
         }
-        Request::StartFileDrag { scope, entries } => {
-            file_transfer::start_drag(window, scope, entries).await
+        Request::StartFileDrag {
+            scope,
+            entries,
+            gesture,
+        } => file_drag::start(window, scope, entries, gesture).await,
+        Request::CancelFileDrag { scope, gesture } => {
+            file_drag::cancel(window, scope, gesture).await
         }
         Request::DroppedFilePaths { scope, offer } => {
             state
@@ -1745,7 +1755,14 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
         | Request::TerminalRead { .. }
         | Request::TerminalWrite { .. }
         | Request::TerminalResize { .. }
-        | Request::TerminalClose { .. }) => terminal_ipc::operation(state, request).await,
+        | Request::TerminalClose { .. }) => {
+            let environment = if let Request::TerminalOpen { scope, .. } = &request {
+                agent_bridge::environment(&window, &state, scope).await?
+            } else {
+                Vec::new()
+            };
+            terminal_ipc::operation_with_environment(state, request, environment).await
+        }
         Request::UpdateCheck => {
             let (response, update) = updates::check(window.app_handle()).await?;
             *state.update.lock().await = update;
@@ -2063,7 +2080,9 @@ pub fn run() {
             dispatch,
             subscribe,
             terminal_ipc::terminal_read,
-            terminal_ipc::terminal_write
+            terminal_ipc::terminal_write,
+            agent_bridge::agent_claim,
+            agent_bridge::agent_reply
         ])
         .build(tauri::generate_context!())
         .expect("Unable to build native app")

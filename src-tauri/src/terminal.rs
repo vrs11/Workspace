@@ -155,6 +155,17 @@ impl TerminalService {
         rows: u16,
         settings: &Settings,
     ) -> Result<(TerminalInfo, String)> {
+        self.open_with_environment(scope, root, cols, rows, settings, &[])
+    }
+    pub fn open_with_environment(
+        &self,
+        scope: &str,
+        root: &Path,
+        cols: u16,
+        rows: u16,
+        settings: &Settings,
+        environment: &[(String, String)],
+    ) -> Result<(TerminalInfo, String)> {
         size(cols, rows)?;
         let mut sessions = self.sessions.lock().map_err(lock_error)?;
         if sessions.len() >= 16 {
@@ -206,6 +217,9 @@ impl TerminalService {
         cmd.cwd(root);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        for (key, value) in environment {
+            cmd.env(key, value);
+        }
         #[cfg(windows)]
         cmd.set_start_suspended(true);
         let mut child = pair

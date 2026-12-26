@@ -1,3 +1,4 @@
+import { editorThemeName } from "../../shared/theme";
 import { memo, lazy, Suspense, useState } from "react";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { monaco } from "./monaco";
@@ -52,7 +53,7 @@ function Editor({
       {
         model,
         automaticLayout: true,
-        theme: current.settings?.theme === "light" ? "vs" : "vs-dark",
+        theme: editorThemeName(current.settings?.theme),
         fontSize: current.settings?.fontSize,
         minimap: { enabled: false },
         readOnly: !!current.docs[entry]?.readonly,
@@ -75,21 +76,22 @@ function Editor({
     const binding = { entry, editor };
     setReady(binding);
     const stopGutter = installGutterMenu(editor, monaco, setContext);
-    monaco.editor.setTheme(
-      current.settings?.theme === "light" ? "vs" : "vs-dark",
-    );
+    monaco.editor.setTheme(editorThemeName(current.settings?.theme));
     const key = `${entry}:${group}`;
     const view = views.get(key);
     if (view) editor.restoreViewState(view);
-    const target = useApp.getState().navigate;
-    if (target?.entry === entry) {
-      editor.setPosition({
-        lineNumber: Math.min(target.line, model.getLineCount()),
-        column: 1,
-      });
-      editor.revealLineInCenter(target.line);
+    const navigate = () => {
+      const target = useApp.getState().navigate;
+      if (target?.entry !== entry || group !== "primary") return;
+      const line = Math.max(1, Math.min(target.line, model.getLineCount()));
+      editor.setPosition({ lineNumber: line, column: 1 });
+      editor.revealLineInCenter(line);
       useApp.getState().set({ navigate: null });
-    }
+    };
+    navigate();
+    const stopNavigation = useApp.subscribe((next, previous) => {
+      if (next.navigate !== previous.navigate) navigate();
+    });
     const focus = (event: Event) => {
       if (shown.current && (event as CustomEvent<string>).detail === group)
         editor.focus();
@@ -125,6 +127,7 @@ function Editor({
       setReady((current) => (current === binding ? null : current));
       setContext(null);
       stopGutter();
+      stopNavigation();
       const view = editor.saveViewState();
       if (view) {
         if (views.size > 200) views.clear();
@@ -144,7 +147,7 @@ function Editor({
         readOnly: !!readonly,
         ...editorViewOptions(),
       });
-      monaco.editor.setTheme(theme === "light" ? "vs" : "vs-dark");
+      monaco.editor.setTheme(editorThemeName(theme));
     }
   }, [font, readonly, theme, softWrap, lineNumbers]);
   return (

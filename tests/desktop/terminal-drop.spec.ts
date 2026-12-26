@@ -154,6 +154,7 @@ it("pastes native Explorer file drops into the correct live PTY, including multi
             listen(
               name: string,
               callback: (event: { payload: unknown }) => void,
+              options?: { target: string },
             ): Promise<unknown>;
           };
         };
@@ -168,8 +169,10 @@ it("pastes native Explorer file drops into the correct live PTY, including multi
       window as unknown as { terminalDropEvents: unknown[] }
     ).terminalDropEvents = records;
     for (const name of ["workspace-native-file", "workspace-native-file-end"])
-      await api.event.listen(name, ({ payload }) =>
-        records.push({ name, payload }),
+      await api.event.listen(
+        name,
+        ({ payload }) => records.push({ name, payload }),
+        { target: "main" },
       );
     window.addEventListener("workspace-file-drop", (event) => {
       const { target, drag, offer } = (event as CustomEvent).detail;

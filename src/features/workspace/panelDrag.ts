@@ -87,6 +87,7 @@ export function beginPanelDrag(
   const key = (next: KeyboardEvent) => {
     if (next.key === "Escape") {
       next.preventDefault();
+      next.stopImmediatePropagation();
       cancel();
     }
   };

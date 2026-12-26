@@ -40,7 +40,11 @@ interface State {
   bottom: "changes" | "history" | "terminal" | "search" | "output";
   toolRequest: number;
   explorerExpanded: string[];
-  explorerReveal: { scope: string; entry: string } | null;
+  explorerReveal: {
+    scope: string;
+    entry: string;
+    complete?: (error?: string) => void;
+  } | null;
   gitHistory: boolean;
   navigate: { entry: string; line: number } | null;
   notice: string;

@@ -981,4 +981,288 @@ describe("syntax, real media and configurable keymap", () => {
       expect(mismatches).toBe(0);
     }
   });
+  it("keeps controls and editor status in one compact bottom bar at wide and narrow widths", async () => {
+    await browser.waitUntil(
+      async () =>
+        (await $(".recent-projects button").isDisplayed()) ||
+        (await $('.explorer [role="tree"]').isDisplayed()),
+    );
+    if (await $(".recent-projects button").isDisplayed()) {
+      await $(".recent-projects button").click();
+      await $(".trust-banner button").waitForDisplayed();
+      await $(".trust-banner button").click();
+      await $(".dialog-content button.primary").click();
+    }
+    await $('.tree-label[title="hello.ts"]').waitForDisplayed();
+    await open("hello.ts");
+    await $(".editor-surface textarea.inputarea").waitForExist();
+    await $('.app-bar select[aria-label="Language mode"]').waitForExist();
+    const path = editorModulePath();
+    await browser.execute(async (path) => {
+      const { monaco } = (await import(path)) as { monaco: typeof Monaco };
+      const editor = monaco.editor
+        .getEditors()
+        .find(
+          (editor) =>
+            editor.getModel() &&
+            editor.getContainerDomNode()?.closest(".main-editor"),
+        )!;
+      editor.setPosition({ lineNumber: 1, column: 3 });
+      editor.focus();
+    }, path);
+    await browser.waitUntil(async () =>
+      (await $(".app-bar .cursor-position").getText()).includes("Ln 1, Col 3"),
+    );
+    const evidence = [];
+    for (const width of [1400, 1000, 800]) {
+      await browser.execute(async (width) => {
+        const api = (
+          window as unknown as {
+            __TAURI__: {
+              window: {
+                getCurrentWindow(): { setSize(size: unknown): Promise<void> };
+              };
+              dpi: {
+                LogicalSize: new (width: number, height: number) => unknown;
+              };
+            };
+          }
+        ).__TAURI__;
+        await api.window
+          .getCurrentWindow()
+          .setSize(new api.dpi.LogicalSize(width, 800));
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        );
+      }, width);
+      const layout = await browser.execute(() => {
+        const header = document.querySelector<HTMLElement>(".app-bar")!;
+        const bounds = header.getBoundingClientRect();
+        const workspace = document
+          .querySelector(".workspace")!
+          .getBoundingClientRect();
+        const controls = [
+          ...header.querySelectorAll<HTMLElement>("button, select"),
+        ].filter((node) => node.getClientRects().length > 0);
+        const groups = [...header.children]
+          .filter((node) => !node.classList.contains("header-spacer"))
+          .map((node) => node.getBoundingClientRect())
+          .filter((box) => box.width > 0);
+        return {
+          width: innerWidth,
+          height: bounds.height,
+          workspaceTop: workspace.top,
+          workspaceBottom: workspace.bottom,
+          viewportHeight: innerHeight,
+          noHeader: !document.querySelector(".app-shell > header"),
+          statusInBar: !!header.querySelector(".status-bar .cursor-position"),
+          trusted: header
+            .querySelector(".project-trust")
+            ?.getAttribute("data-trusted"),
+          controlsFit: controls.every((node) => {
+            const box = node.getBoundingClientRect();
+            return (
+              box.left >= bounds.left &&
+              box.right <= bounds.right &&
+              box.top >= bounds.top &&
+              box.bottom <= bounds.bottom &&
+              node.contains(
+                document.elementFromPoint(
+                  box.x + box.width / 2,
+                  box.y + box.height / 2,
+                ),
+              )
+            );
+          }),
+          noGroupOverlap: groups.every(
+            (box, index) => !index || box.left >= groups[index - 1].right - 0.5,
+          ),
+        };
+      });
+      expect(layout.height).toBe(28);
+      expect(layout.workspaceTop).toBe(0);
+      expect(layout.workspaceBottom).toBe(layout.viewportHeight - 28);
+      expect(layout.noHeader).toBe(true);
+      expect(layout.statusInBar).toBe(true);
+      expect(layout.trusted).toBe("true");
+      expect(layout.controlsFit).toBe(true);
+      expect(layout.noGroupOverlap).toBe(true);
+      await expect($('.app-bar [aria-label="Open folder"]')).toBeEnabled();
+      await expect($('.app-bar [aria-label="Recent projects"]')).toBeEnabled();
+      await expect($('.app-bar [aria-label="Quick open"]')).toBeEnabled();
+      await expect($('.app-bar [aria-label="Command palette"]')).toBeEnabled();
+      await expect($('.app-bar [aria-label="Settings"]')).toBeEnabled();
+      await browser.saveScreenshot(
+        `artifacts/evidence/desktop/compact-workspace-bar-${width}.png`,
+      );
+      evidence.push(layout);
+    }
+    await $('.app-bar [aria-label="Quick open"]').click();
+    await $('.palette [role="combobox"]').waitForDisplayed();
+    await browser.execute(() =>
+      document.querySelector('.palette [role="combobox"]')!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
+    await $(".palette").waitForExist({ reverse: true });
+    await $('.app-bar [aria-label="Settings"]').click();
+    await $("h2=Workspace settings").waitForDisplayed();
+    await $('[aria-label="Close settings"]').click();
+    writeFileSync(
+      "artifacts/evidence/desktop/compact-workspace-bar.json",
+      JSON.stringify(evidence, null, 2) + "\n",
+    );
+  });
+});
+
+describe("coordinated Workspace themes", () => {
+  it("renders matching graphite and cloud themes across chrome, editor and terminal", async () => {
+    await browser.waitUntil(
+      async () =>
+        (await $(".recent-projects button").isDisplayed()) ||
+        (await $('.explorer [role="tree"]').isDisplayed()),
+    );
+    if (await $(".recent-projects button").isDisplayed()) {
+      await $(".recent-projects button").click();
+      await $(".trust-banner button").waitForDisplayed();
+      await $(".trust-banner button").click();
+      await $(".dialog-content button.primary").click();
+    }
+    const sample = [
+      "// Workspace · a focused place to build",
+      "interface Project {",
+      "  name: string;",
+      "  root: string;",
+      "  trusted: boolean;",
+      "}",
+      "",
+      "const project: Project = {",
+      '  name: "My workspace",',
+      '  root: "./projects/workspace",',
+      "  trusted: true,",
+      "};",
+      "",
+      "export async function openProject(path: string) {",
+      "  const files = await discoverFiles(path);",
+      "  const visible = files.filter(file => !file.hidden);",
+      "  return { project, files: visible, count: visible.length };",
+      "}",
+      "",
+      "function discoverFiles(root: string) {",
+      '  return Promise.resolve([{ name: "index.ts", hidden: false }]);',
+      "}",
+    ].join("\n");
+    writeFileSync(
+      join(process.env.AW_DESKTOP_PROJECT!, "theme-sample.ts"),
+      sample,
+    );
+    writeFileSync(
+      join(process.env.AW_DESKTOP_PROJECT!, "theme-terminal.sh"),
+      "printf 'Workspace terminal\\n\\033[32mReady\\033[0m  ·  24 files indexed\\n\\033[34mInfo\\033[0m   ·  Watching for changes\\n\\033[33mReview\\033[0m ·  2 modified files\\n'\n",
+    );
+    await $('button[aria-label="Refresh files"]').click();
+    await $('.tree-label[title="theme-sample.ts"]').waitForDisplayed();
+    await open("theme-sample.ts");
+    await $(".editor-surface textarea.inputarea").waitForExist();
+    await $('button[aria-label="New terminal"]').waitForDisplayed();
+    await $('button[aria-label="New terminal"]').click();
+    await $(".terminal-view .xterm-helper-textarea").waitForExist();
+    await browser.execute(() => {
+      const target = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-view .xterm-helper-textarea",
+      )!;
+      target.focus();
+      const data = new DataTransfer();
+      data.setData("text/plain", "sh ./theme-terminal.sh\n");
+      target.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: data,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    const evidence = [];
+    for (const name of ["dark", "light"] as const) {
+      await $('.app-bar [aria-label="Settings"]').click();
+      await $(".settings-panel select:has(option[value=light])").waitForExist();
+      await browser.execute((name) => {
+        const select = document.querySelector<HTMLSelectElement>(
+          ".settings-panel select:has(option[value=light])",
+        )!;
+        select.value = name;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }, name);
+      await browser.waitUntil(
+        async () => (await $("html").getAttribute("data-theme")) === name,
+      );
+      await $('[aria-label="Close settings"]').click();
+      const path = editorModulePath();
+      const appearance = await browser.execute(async (path) => {
+        const { monaco } = (await import(path)) as { monaco: typeof Monaco };
+        const editor = monaco.editor
+          .getEditors()
+          .find(
+            (e) =>
+              e.getModel() && e.getContainerDomNode()?.closest(".main-editor"),
+          )!;
+        editor.setSelection(new monaco.Range(15, 3, 16, 63));
+        editor.focus();
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        );
+        const root = getComputedStyle(document.documentElement);
+        const surface = document.querySelector<HTMLElement>(
+          ".main-editor .monaco-editor",
+        )!;
+        return {
+          name: document.documentElement.dataset.theme,
+          editorToken: root.getPropertyValue("--editor").trim(),
+          editor: getComputedStyle(surface).backgroundColor,
+          terminal: getComputedStyle(document.querySelector(".terminal-panel")!)
+            .backgroundColor,
+          status: getComputedStyle(document.querySelector(".app-bar")!)
+            .backgroundColor,
+          selection: root.getPropertyValue("--selected").trim(),
+          surface: root.getPropertyValue("--surface").trim(),
+          activeModel: editor.getModel()!.getValue(),
+          selectionLines:
+            editor.getSelection()!.endLineNumber -
+            editor.getSelection()!.startLineNumber,
+          syntaxColors: [
+            ...new Set(
+              [
+                ...surface.querySelectorAll(
+                  ".view-lines .mtk1, .view-lines [class^=mtk]",
+                ),
+              ].map((node) => getComputedStyle(node).color),
+            ),
+          ],
+        };
+      }, path);
+      expect(appearance.name).toBe(name);
+      expect(appearance.editor).toBe(
+        name === "dark" ? "rgb(22, 24, 29)" : "rgb(252, 252, 253)",
+      );
+      expect(appearance.terminal).toBe(appearance.editor);
+      expect(appearance.status).toBe(
+        name === "dark" ? "rgb(32, 38, 48)" : "rgb(228, 234, 243)",
+      );
+      expect(appearance.activeModel).toBe(sample);
+      expect(appearance.selectionLines).toBe(1);
+      expect(appearance.syntaxColors.length).toBeGreaterThan(3);
+      await browser.saveScreenshot(
+        `artifacts/evidence/desktop/workspace-theme-${name}.png`,
+      );
+      evidence.push(appearance);
+    }
+    writeFileSync(
+      "artifacts/evidence/desktop/workspace-themes.json",
+      JSON.stringify(evidence, null, 2) + "\n",
+    );
+  });
 });

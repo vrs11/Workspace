@@ -1,3 +1,4 @@
+import { editorThemeName } from "../../shared/theme";
 import { viewOperation } from "../workspace/viewResources";
 import { languageFor } from "./languages";
 import { useEffect, useRef, useState } from "react";
@@ -55,7 +56,7 @@ export default function DiffEditor({
           automaticLayout: true,
           readOnly: true,
           renderSideBySide: !inline,
-          theme: theme === "light" ? "vs" : "vs-dark",
+          theme: editorThemeName(theme),
           minimap: { enabled: false },
           fixedOverflowWidgets: true,
           useShadowDOM: false,

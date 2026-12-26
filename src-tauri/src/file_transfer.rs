@@ -6,20 +6,28 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 #[derive(Default)]
-pub struct FileTransfers(Mutex<VecDeque<Offer>>);
+pub struct FileTransfers {
+    offers: Mutex<VecDeque<Offer>>,
+    pub(crate) drag: crate::file_drag::Gestures,
+}
 struct Offer {
     id: String,
     paths: Vec<PathBuf>,
     created: Instant,
 }
 impl FileTransfers {
+    pub(crate) fn clear_offers(&self) {
+        if let Ok(mut offers) = self.offers.lock() {
+            offers.clear();
+        }
+    }
     pub fn offer(&self, paths: Vec<PathBuf>) -> Option<String> {
         if paths.is_empty() || paths.len() > 100 {
             return None;
         }
-        let mut offers = self.0.lock().ok()?;
+        let mut offers = self.offers.lock().ok()?;
         offers.retain(|o| o.created.elapsed() < Duration::from_secs(120));
         while offers.len() >= 8 {
             offers.pop_front();
@@ -34,7 +42,7 @@ impl FileTransfers {
     }
     pub fn peek(&self, id: &str) -> Result<Vec<PathBuf>> {
         let offers = self
-            .0
+            .offers
             .lock()
             .map_err(|_| AppError::new("internal", "File drop unavailable"))?;
         offers
@@ -45,7 +53,7 @@ impl FileTransfers {
     }
     pub fn take(&self, id: &str) -> Result<Vec<PathBuf>> {
         let mut offers = self
-            .0
+            .offers
             .lock()
             .map_err(|_| AppError::new("internal", "File drop unavailable"))?;
         offers.retain(|o| o.created.elapsed() < Duration::from_secs(120));
@@ -108,12 +116,18 @@ pub fn window_event(window: &tauri::Window, event: &tauri::DragDropEvent) {
         return;
     };
     let (phase, position, paths) = match event {
-        tauri::DragDropEvent::Enter { paths, position } => ("over", Some(position), Some(paths)),
+        tauri::DragDropEvent::Enter { paths, position } => ("enter", Some(position), Some(paths)),
         tauri::DragDropEvent::Over { position } => ("over", Some(position), None),
         tauri::DragDropEvent::Drop { paths, position } => ("drop", Some(position), Some(paths)),
         tauri::DragDropEvent::Leave => ("leave", None, None),
         _ => return,
     };
+    if phase == "enter" {
+        state.files.drag.enter();
+    }
+    if state.files.drag.canceled() && (phase == "enter" || phase == "over" || phase == "drop") {
+        return;
+    }
     #[cfg(feature = "desktop-test")]
     eprintln!(
         "native_file_event phase={phase} x={} y={} count={}",
@@ -140,7 +154,9 @@ pub fn window_event(window: &tauri::Window, event: &tauri::DragDropEvent) {
     let scale = 1.;
     #[cfg(not(target_os = "macos"))]
     let scale = window.scale_factor().unwrap_or(1.);
-    let _ = window.emit(
+    let _ = crate::window_events::emit(
+        window,
+        window.label(),
         "workspace-native-file",
         FileEvent {
             phase,
@@ -155,59 +171,6 @@ pub fn window_event(window: &tauri::Window, event: &tauri::DragDropEvent) {
             },
         },
     );
-}
-pub async fn start_drag(
-    window: tauri::WebviewWindow,
-    scope: String,
-    entries: Vec<String>,
-) -> Result<crate::dto::Response> {
-    let host = crate::windows::state(window.app_handle(), window.label())?
-        .host
-        .clone();
-    let paths = tauri::async_runtime::spawn_blocking(move || {
-        host.lock()
-            .map_err(|_| AppError::new("internal", "Workspace unavailable"))?
-            .project(&scope, true, true)?
-            .drag_paths(&entries)
-    })
-    .await
-    .map_err(|_| AppError::new("internal", "File drag worker failed"))??;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let app = window.app_handle().clone();
-    app.run_on_main_thread(move || {
-        #[cfg(target_os = "linux")]
-        let raw_window = window.gtk_window();
-        #[cfg(not(target_os = "linux"))]
-        let raw_window = tauri::Result::Ok(window.clone());
-        let emitter = window.clone();
-        let result = raw_window
-            .map_err(|_| AppError::new("window", "File drag window unavailable"))
-            .and_then(|raw| {
-                drag::start_drag(
-                    &raw,
-                    drag::DragItem::Files(paths),
-                    drag::Image::Raw(include_bytes!("../icons/32x32.png").to_vec()),
-                    move |_, _| {
-                        let _ = emitter.emit("workspace-native-file-end", ());
-                    },
-                    drag::Options {
-                        mode: drag::DragMode::CopyOrMove,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|_| {
-                    AppError::new(
-                        "drag",
-                        "Could not start dragging. Keep the mouse button held and try again.",
-                    )
-                })
-            });
-        let _ = tx.send(result);
-    })
-    .map_err(|_| AppError::new("window", "File drag window unavailable"))?;
-    rx.await
-        .map_err(|_| AppError::new("internal", "File drag was interrupted"))??;
-    Ok(crate::dto::Response::Ok)
 }
 #[cfg(test)]
 mod tests {
@@ -227,7 +190,7 @@ mod tests {
         }
         assert!(offers.take(&old).is_err());
         let stale = offers.offer(vec![PathBuf::from("stale")]).unwrap();
-        offers.0.lock().unwrap().back_mut().unwrap().created =
+        offers.offers.lock().unwrap().back_mut().unwrap().created =
             Instant::now() - Duration::from_secs(121);
         assert!(offers.take(&stale).is_err());
     }

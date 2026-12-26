@@ -449,6 +449,7 @@ function Explorer({ active = true }: { active?: boolean }) {
         setSelected(target);
         revealScroll.current = true;
         setRevealId(target.id);
+        return true;
       } finally {
         if (ticket === revealEpoch.current) {
           revealing.current = false;
@@ -473,10 +474,16 @@ function Explorer({ active = true }: { active?: boolean }) {
     cancelReveal();
     void perform(async () => {
       try {
-        await revealFile(
+        const revealed = await revealFile(
           revealRequest.entry,
           () => useApp.getState().explorerReveal === revealRequest,
         );
+        revealRequest.complete?.(
+          revealed ? undefined : "Explorer selection was interrupted",
+        );
+      } catch (error) {
+        revealRequest.complete?.(errorText(error));
+        throw error;
       } finally {
         if (useApp.getState().explorerReveal === revealRequest)
           useApp.getState().set({ explorerReveal: null });
