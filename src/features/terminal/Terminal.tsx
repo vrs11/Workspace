@@ -39,6 +39,7 @@ import type {
 import { call, rpc, errorText } from "../../shared/ipc/client";
 import { useApp, perform, notice, reportError } from "../../shared/state/store";
 import { ask } from "../../shared/components/Dialog";
+import { activeAppModal } from "../../shared/components/appModal";
 import {
   renderer,
   destroyRenderer,
@@ -814,6 +815,11 @@ function Pane({
   const findInput = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState("");
+  const [context, setContext] = useState<{
+    x: number;
+    y: number;
+    hasSelection: boolean;
+  } | null>(null);
   useEffect(() => {
     let gone = false;
     if (!info || !settings) return;
@@ -861,8 +867,7 @@ function Pane({
         await instance.current?.paste();
       },
       selectAll: () => {
-        instance.current?.term.selectAll();
-        instance.current?.term.focus();
+        instance.current?.selectAll();
       },
       focus: () => instance.current?.term.focus(),
     });
@@ -995,13 +1000,77 @@ function Pane({
         </div>
       )}
       {info ? (
-        <div ref={ref} className="terminal-surface" onPointerDown={focus} />
+        <div
+          ref={ref}
+          className="terminal-surface"
+          onPointerDown={focus}
+          onContextMenuCapture={(event) => {
+            const renderer = instance.current;
+            if (!renderer) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (activeAppModal()) return;
+            focus();
+            setContext({
+              x: event.clientX,
+              y: event.clientY,
+              hasSelection: renderer.term.hasSelection(),
+            });
+          }}
+        />
       ) : (
         <div className="empty-state">
           <p>Session ended.</p>
           <button onClick={start}>Start shell</button>
         </div>
       )}
+      <Menu.Root
+        open={context !== null}
+        onOpenChange={(open) => {
+          if (!open) setContext(null);
+        }}
+      >
+        <Menu.Trigger asChild>
+          <button
+            aria-label="Terminal text actions"
+            className="terminal-context-anchor"
+            tabIndex={-1}
+            style={{ left: context?.x ?? 0, top: context?.y ?? 0 }}
+          />
+        </Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Content
+            aria-label="Terminal text actions"
+            className="dock-menu"
+            align="start"
+            collisionPadding={8}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              if (!activeAppModal()) instance.current?.term.focus();
+            }}
+          >
+            <Menu.Item
+              disabled={!context?.hasSelection}
+              onSelect={() =>
+                void perform(async () => instance.current?.copy())
+              }
+            >
+              Copy
+            </Menu.Item>
+            <Menu.Item
+              disabled={!!status?.exited || !!status?.error}
+              onSelect={() =>
+                void perform(async () => instance.current?.paste())
+              }
+            >
+              Paste
+            </Menu.Item>
+            <Menu.Item onSelect={() => instance.current?.selectAll()}>
+              Select all
+            </Menu.Item>
+          </Menu.Content>
+        </Menu.Portal>
+      </Menu.Root>
     </div>
   );
 }

@@ -6,14 +6,15 @@ use crate::{
     workspace::Workspace,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct DiffSnapshot {
     pub entry: String,
+    repository: PathBuf,
     pub staged: bool,
     pub full: Vec<u8>,
     pub parts: Vec<Vec<u8>>,
@@ -126,7 +127,7 @@ pub fn path_repository_root(exe: &Path, directory: &Path) -> Result<PathBuf> {
     if !output.success {
         return Err(AppError::new(
             "notRepository",
-            "This item is not in a Git repository. Copy its project-relative or absolute path instead.",
+            "No Git working tree was found at this location.",
         ));
     }
     Ok(PathBuf::from(os(output
@@ -134,6 +135,18 @@ pub fn path_repository_root(exe: &Path, directory: &Path) -> Result<PathBuf> {
         .strip_suffix(b"\n")
         .unwrap_or(&output.stdout))?)
     .canonicalize()?)
+}
+fn has_repository_marker(dir: &cap_std::fs::Dir) -> bool {
+    dir.symlink_metadata(".git")
+        .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file())
+}
+
+fn exact_repository_root(exe: &Path, candidate: &Path) -> Result<PathBuf> {
+    let root = path_repository_root(exe, candidate)?;
+    if root != candidate {
+        return Err(AppError::new("scope", "Git repository folder changed"));
+    }
+    Ok(root)
 }
 pub struct ParsedChange {
     pub path: OsString,
@@ -211,12 +224,19 @@ pub fn parse_status(bytes: &[u8]) -> Result<(String, Option<String>, Vec<ParsedC
 /// A read-only, scoped snapshot of the requested viewport paths. No workspace
 /// mutex or live Workspace reference is retained while Git executes.
 pub struct DecorationRead {
-    pub project: Project,
-    pub repository: Option<PathBuf>,
+    project: Project,
+    dir: cap_std::fs::Dir,
     exe: PathBuf,
     paths: Vec<(String, PathBuf)>,
 }
 impl DecorationRead {
+    pub(crate) fn paths_are_current(&self, workspace: &Workspace) -> bool {
+        self.project.root == workspace.project.root
+            && self
+                .paths
+                .iter()
+                .all(|(id, path)| workspace.entries.get(id) == Some(path))
+    }
     fn checked(&self, root: &Path, arguments: &[OsString]) -> Result<Vec<u8>> {
         let output =
             command_with_timeout(&self.exe, root, arguments, None, Duration::from_secs(10))?;
@@ -229,45 +249,68 @@ impl DecorationRead {
         Ok(output.stdout)
     }
     pub fn read(&self) -> Result<Response> {
-        if self.paths.is_empty() {
-            return Ok(Response::GitDecorations {
-                decorations: Vec::new(),
-            });
-        }
-        let candidate = self
-            .repository
-            .as_deref()
-            .unwrap_or(Path::new(&self.project.root));
-        let output = self.checked(candidate, &args(&["rev-parse", "--show-toplevel"]))?;
-        let root =
-            PathBuf::from(os(output.strip_suffix(b"\n").unwrap_or(&output))?).canonicalize()?;
-        if !root.starts_with(Path::new(&self.project.root)) {
-            return Err(AppError::new(
-                "scope",
-                "Repository is outside the opened folder",
-            ));
-        }
-        let mut queries = Vec::new();
-        let mut input = Vec::new();
+        let project_root = Path::new(&self.project.root);
+        let mut markers = HashMap::new();
+        let mut groups: HashMap<&Path, Vec<(&str, PathBuf)>> = HashMap::new();
         for (id, path) in &self.paths {
-            let absolute = Path::new(&self.project.root).join(path);
-            let Ok(relative) = absolute.strip_prefix(&root) else {
-                continue;
-            };
+            // Start at the item itself so a repository folder gets its own rollup.
+            if let Some(repository) = path.ancestors().find(|ancestor| {
+                *markers.entry(*ancestor).or_insert_with(|| {
+                    security::directory(&self.dir, ancestor)
+                        .is_ok_and(|dir| has_repository_marker(&dir))
+                })
+            }) {
+                groups.entry(repository).or_default().push((
+                    id,
+                    path.strip_prefix(repository)
+                        .expect("walked ancestor")
+                        .into(),
+                ));
+            }
+        }
+        let mut decorations = HashMap::new();
+        let mut first_error = None;
+        for (repository, queries) in groups {
+            match exact_repository_root(&self.exe, &project_root.join(repository))
+                .and_then(|root| self.read_repository(&root, queries))
+            {
+                Ok(values) => {
+                    decorations.extend(values.into_iter().map(|value| (value.entry.clone(), value)))
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if decorations.is_empty()
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+        Ok(Response::GitDecorations {
+            decorations: self
+                .paths
+                .iter()
+                .filter_map(|(id, _)| decorations.remove(id))
+                .collect(),
+        })
+    }
+
+    fn read_repository(
+        &self,
+        root: &Path,
+        queries: Vec<(&str, PathBuf)>,
+    ) -> Result<Vec<GitDecoration>> {
+        let mut input = Vec::new();
+        for (_, path) in &queries {
             // check-ignore rejects pathspec magic; ./ keeps even :(glob) names literal.
-            let query = Path::new(".").join(relative);
+            let query = Path::new(".").join(path);
             input.extend_from_slice(query.as_os_str().as_encoded_bytes());
             input.push(0);
-            queries.push((id, relative.to_path_buf()));
-        }
-        if queries.is_empty() {
-            return Ok(Response::GitDecorations {
-                decorations: Vec::new(),
-            });
         }
         let ignored_output = command_with_timeout(
             &self.exe,
-            &root,
+            root,
             &args(&["--no-literal-pathspecs", "check-ignore", "--stdin", "-z"]),
             Some(&input),
             Duration::from_secs(10),
@@ -310,7 +353,7 @@ impl DecorationRead {
         let mut states: HashMap<PathBuf, (GitFileStatus, bool)> = HashMap::new();
         let mut untracked = HashSet::new();
         if arguments.len() > status_options {
-            let (_, _, changes) = parse_status(&self.checked(&root, &arguments)?)?;
+            let (_, _, changes) = parse_status(&self.checked(root, &arguments)?)?;
             for change in changes {
                 let path = PathBuf::from(&change.path);
                 security::relative(&path)?;
@@ -353,7 +396,7 @@ impl DecorationRead {
             .any(|(state, _)| *state == GitFileStatus::Added)
         {
             let renamed = self.checked(
-                &root,
+                root,
                 &args(&[
                     "diff",
                     "--cached",
@@ -408,16 +451,69 @@ impl DecorationRead {
                     status = GitFileStatus::Ignored;
                 }
                 GitDecoration {
-                    entry: id.clone(),
+                    entry: id.to_owned(),
                     status,
                     staged,
                 }
             })
             .collect();
-        Ok(Response::GitDecorations { decorations })
+        Ok(decorations)
     }
 }
 impl Workspace {
+    pub fn git_repositories(&mut self, exe: &Path) -> Result<Response> {
+        let project_root = PathBuf::from(&self.project.root);
+        let mut queue = VecDeque::from([PathBuf::new()]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut repositories = Vec::new();
+        let mut visited = 0;
+        let mut truncated = false;
+        while let Some(path) = queue.pop_front() {
+            if Instant::now() >= deadline || visited >= 10_000 || repositories.len() >= 64 {
+                truncated = true;
+                break;
+            }
+            visited += 1;
+            let Ok(dir) = security::directory(&self.dir, &path) else {
+                continue;
+            };
+            if has_repository_marker(&dir)
+                && let Ok(root) = exact_repository_root(exe, &project_root.join(&path))
+            {
+                repositories.push(GitRepository {
+                    entry: self.register(path.clone()),
+                    root: security::display(&root),
+                    path: security::display(&path),
+                });
+            }
+            let Ok(children) = dir.entries() else {
+                continue;
+            };
+            for child in children.flatten() {
+                if Instant::now() >= deadline || queue.len() >= 10_000 {
+                    truncated = true;
+                    break;
+                }
+                let name = child.file_name();
+                if [".git", ".agent-workspace"]
+                    .iter()
+                    .any(|reserved| name.to_string_lossy().eq_ignore_ascii_case(reserved))
+                    || !child
+                        .file_type()
+                        .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+                {
+                    continue;
+                }
+                queue.push_back(path.join(name));
+            }
+        }
+        repositories.sort_by(|first, second| first.path.cmp(&second.path));
+        Ok(Response::GitRepositories {
+            repositories,
+            truncated,
+        })
+    }
+
     pub fn decoration_read(&self, exe: &Path, entries: &[String]) -> Result<DecorationRead> {
         if entries.len() > 512 {
             return Err(AppError::limit());
@@ -428,7 +524,7 @@ impl Workspace {
             .collect::<Result<Vec<_>>>()?;
         Ok(DecorationRead {
             project: self.project.clone(),
-            repository: self.repository.clone(),
+            dir: self.dir.try_clone()?,
             exe: exe.to_path_buf(),
             paths,
         })
@@ -438,20 +534,26 @@ impl Workspace {
     }
     pub fn git_root(&mut self, exe: &Path, selected: Option<&str>) -> Result<PathBuf> {
         let candidate = if let Some(id) = selected {
-            Path::new(&self.project.root).join(self.entry(id)?)
+            let relative = self.entry(id)?;
+            security::directory(&self.dir, &relative)?;
+            Path::new(&self.project.root).join(relative)
         } else {
             self.repository
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(&self.project.root))
         };
-        let out = checked(
-            exe,
-            &candidate,
-            &args(&["rev-parse", "--show-toplevel"]),
-            None,
-        )?;
-        let raw = out.strip_suffix(b"\n").unwrap_or(&out);
-        let root = PathBuf::from(os(raw)?).canonicalize()?;
+        let root = path_repository_root(exe, &candidate)?;
+        if selected.is_none()
+            && self
+                .repository
+                .as_ref()
+                .is_some_and(|repository| *repository != root)
+        {
+            return Err(AppError::new(
+                "notRepository",
+                "The selected Git repository is no longer available",
+            ));
+        }
         if !root.starts_with(Path::new(&self.project.root)) {
             return Err(AppError::new(
                 "scope",
@@ -469,14 +571,35 @@ impl Workspace {
         Ok(root)
     }
     fn git_path(&self, root: &Path, entry: &str) -> Result<PathBuf> {
-        Path::new(&self.project.root)
-            .join(self.entry(entry)?)
+        let project_root = Path::new(&self.project.root);
+        let entry = self.entry(entry)?;
+        let path = project_root
+            .join(&entry)
             .strip_prefix(root)
             .map(Path::to_path_buf)
-            .map_err(|_| AppError::new("scope", "File belongs to another repository"))
+            .map_err(|_| AppError::new("scope", "File belongs to another repository"))?;
+        let repository = root
+            .strip_prefix(project_root)
+            .map_err(|_| AppError::new("scope", "Repository is outside the project"))?;
+        // The parent repository can review a nested worktree as a gitlink.
+        // Entries below that boundary must be operated on by the child itself.
+        if entry
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| parent.starts_with(repository) && *parent != repository)
+            .any(|parent| {
+                security::directory(&self.dir, parent).is_ok_and(|dir| has_repository_marker(&dir))
+            })
+        {
+            return Err(AppError::new("scope", "File belongs to another repository"));
+        }
+        Ok(path)
     }
     fn staged_revision(&self, exe: &Path, root: &Path) -> Result<String> {
-        Ok(hash(&checked(
+        let mut digest = blake3::Hasher::new();
+        digest.update(root.as_os_str().as_encoded_bytes());
+        digest.update(b"\0");
+        digest.update(&checked(
             exe,
             root,
             &args(&[
@@ -488,7 +611,8 @@ impl Workspace {
                 "--full-index",
             ]),
             None,
-        )?))
+        )?);
+        Ok(digest.finalize().to_hex().to_string())
     }
     pub fn git_status(&mut self, exe: &Path, selected: Option<&str>) -> Result<Response> {
         let root = self.git_root(exe, selected)?;
@@ -677,6 +801,7 @@ impl Workspace {
             id.clone(),
             std::sync::Arc::new(DiffSnapshot {
                 entry: entry.into(),
+                repository: root,
                 staged,
                 signature: hash(&raw),
                 full: raw,
@@ -722,6 +847,11 @@ impl Workspace {
             .diffs
             .get(id)
             .ok_or_else(|| AppError::conflict("Diff expired; select the hunk again"))?;
+        if snap.repository != root {
+            return Err(AppError::conflict(
+                "Switch to the repository that owns this diff before staging",
+            ));
+        }
         if snap.staged != unstage {
             return Err(AppError::conflict("Wrong diff base for staging"));
         }

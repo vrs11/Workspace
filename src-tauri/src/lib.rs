@@ -151,16 +151,8 @@ fn read_decorations(host: &Arc<Mutex<Host>>, scope: &str, entries: &[String]) ->
         .lock()
         .map_err(|_| AppError::new("internal", "Host unavailable"))?;
     let workspace = host.project(scope, true, false)?;
-    if workspace
-        .repository
-        .as_deref()
-        .unwrap_or(Path::new(&workspace.project.root))
-        != job
-            .repository
-            .as_deref()
-            .unwrap_or(Path::new(&job.project.root))
-    {
-        return Err(AppError::new("scope", "Selected repository changed"));
+    if !job.paths_are_current(workspace) {
+        return Err(AppError::new("scope", "Explorer entries changed"));
     }
     Ok(response)
 }
@@ -415,9 +407,11 @@ impl Host {
         use notify::Watcher;
         let scope = project.id.clone();
         let root = PathBuf::from(&project.root);
-        let last = Arc::new(Mutex::new(
-            std::time::Instant::now() - std::time::Duration::from_secs(1),
-        ));
+        let (changes, pending) = std::sync::mpsc::sync_channel(1);
+        let degraded = Arc::new(AtomicBool::new(false));
+        let watch_degraded = degraded.clone();
+        let repositories_changed = Arc::new(AtomicBool::new(false));
+        let watch_repositories = repositories_changed.clone();
         let mut watcher = notify::recommended_watcher(
             move |event: std::result::Result<notify::Event, notify::Error>| {
                 if event
@@ -426,15 +420,17 @@ impl Host {
                 {
                     return;
                 }
-                if let Ok(mut last) = last.lock() {
-                    if last.elapsed() > std::time::Duration::from_millis(300) {
-                        *last = std::time::Instant::now();
-                        bus.emit(StreamEvent::Changed {
-                            scope: scope.clone(),
-                            degraded: event.is_err(),
-                        });
-                    }
+                if event.is_err() {
+                    watch_degraded.store(true, Ordering::SeqCst);
                 }
+                if event
+                    .as_ref()
+                    .map_or(true, Self::watch_repositories_changed)
+                {
+                    watch_repositories.store(true, Ordering::SeqCst);
+                }
+                // A full queue already represents every change in this batch.
+                let _ = changes.try_send(());
             },
         )
         .map_err(|_| AppError::new("watcher", "Watcher setup failed; use explicit refresh"))?;
@@ -442,11 +438,43 @@ impl Host {
             .watch(Path::new(&project.root), notify::RecursiveMode::Recursive)
             .is_ok()
         {
+            std::thread::spawn(move || {
+                while pending.recv().is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(125));
+                    let _ = pending.try_recv();
+                    if !bus.emit_wait(StreamEvent::Changed {
+                        scope: scope.clone(),
+                        degraded: degraded.swap(false, Ordering::SeqCst),
+                        repositories_changed: repositories_changed.swap(false, Ordering::SeqCst),
+                    }) {
+                        break;
+                    }
+                }
+            });
             Ok(Some(watcher))
         } else {
             tracing::warn!("Watch unavailable; focus and explicit refresh remain active");
             Ok(None)
         }
+    }
+    fn watch_repositories_changed(event: &notify::Event) -> bool {
+        use notify::{
+            EventKind,
+            event::{CreateKind, ModifyKind, RemoveKind},
+        };
+        event.need_rescan()
+            || matches!(
+                event.kind,
+                EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+            )
+            || event
+                .paths
+                .iter()
+                .any(|path| path.file_name().is_some_and(|name| name == ".git"))
+            || (matches!(
+                event.kind,
+                EventKind::Create(CreateKind::Any) | EventKind::Modify(ModifyKind::Name(_))
+            ) && event.paths.iter().any(|path| path.is_dir()))
     }
     fn handle(
         &mut self,
@@ -1050,6 +1078,10 @@ impl Host {
                 self.project(&scope, true, false)?
                     .git_decorations(&exe, &entries)
             }
+            Request::GitRepositories { scope } => {
+                let exe = self.tool("git")?;
+                self.project(&scope, true, false)?.git_repositories(&exe)
+            }
             Request::GitBlame { scope, entry, text } => {
                 let exe = self.tool("git")?;
                 self.project(&scope, true, false)?
@@ -1612,6 +1644,9 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
             .await
             .map_err(|_| AppError::new("internal", "Path worker failed"))?
         }
+        Request::GitRepositories { scope } => {
+            workspace_jobs::repositories(state.host.clone(), scope).await
+        }
         Request::GitDecorations { scope, entries } => {
             let generation = state
                 .decoration_generation
@@ -1656,14 +1691,21 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
                 .terminal_context
                 .write()
                 .map_err(|_| AppError::new("internal", "Workspace unavailable"))?;
-            if !h.terminals.is_empty()
-                || h.workspace
-                    .as_ref()
-                    .is_some_and(|w| w.dirty() || w.operations_busy())
-            {
+            if !h.terminals.is_empty() {
                 return Err(AppError::conflict(
-                    "Resolve unsaved files, terminals and active Git operations before quitting",
+                    "Close the remaining terminals before quitting",
                 ));
+            }
+            if let Some(workspace) = &h.workspace {
+                if workspace.dirty() {
+                    return Err(AppError::conflict("Resolve unsaved files before quitting"));
+                }
+                if workspace.close_blocked_by_operation() {
+                    return Err(AppError::new(
+                        "workspaceBusy",
+                        "Wait for the active file or Git operation to finish, then confirm close again",
+                    ));
+                }
             }
             state.closing.store(true, Ordering::SeqCst);
             if window.destroy().is_err() {

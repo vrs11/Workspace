@@ -158,9 +158,16 @@ Open an image, video or audio file from Files or Quick open to preview it in an 
 
 When idle or focus-loss autosave is enabled, the normal toolbar Save button is hidden. The Save and Save All shortcuts and command-palette actions remain available. Error Retry and explicit conflict/recovery decisions stay visible.
 
-The macOS `com.apple.macl` attribute is preserved during saves, including after
-moving a file out of and back into the workspace. On macOS and Unix, files with
-other metadata that cannot be preserved open read-only.
+In the editor's Find bar, **Select all** selects every search match for editing
+with multiple cursors, using the current regex, case, whole-word and selection
+scope options. The button's tooltip reads **Select all occurrences as cursors**;
+its compact icon remains available when the editor pane is narrow.
+
+On macOS, saves preserve ordinary download quarantine attributes, Finder tags
+and information, and the `com.apple.macl` attribute. macOS manages
+`com.apple.provenance` on the replacement file; its value never blocks a save or
+requires metadata-loss approval. Files with metadata that cannot be preserved
+open read-only.
 Choose **Edit anyway…** to review the affected metadata, then **Accept loss and
 edit** to permit its removal when this file is saved (including autosave). Cancel
 keeps it read-only. Approval applies only to the open file and expires if its
@@ -192,9 +199,14 @@ folder** to restore the complete folder without overwriting an existing path.
 This recoverable move requires the folder and app data to be on the same volume;
 use the system Trash for folders on other volumes.
 
+The Git tab discovers repositories inside a trusted project, including nested
+repositories, linked working trees and submodules. Use the repository picker to
+view Changes or History and run Git actions for one repository. Explorer shows
+each file’s status in its own repository.
+
 In a trusted Git project, Explorer colors modified files blue, added files green,
-untracked files brown, staged changes teal, renames purple, conflicts/deletions red
-and ignored files gray. Unchanged files keep the normal color. Folders reflect
+untracked files brown, staged changes teal, renames purple, and conflicts/deletions red.
+Ignored files use the normal text color and show an `I` badge. Folders reflect
 changes inside them; small status badges and tooltips explain the colors. Unsaved
 edits to tracked files turn blue immediately. These indicators work with Git hidden.
 
@@ -202,7 +214,7 @@ Use Files and Search inside Explorer; Quick open remains a popup. Drag a file or
 
 The editor shares one Monaco text model between views, with dirty indicators, undo/redo, find/replace, line navigation, save-all, and acknowledged private recovery checkpoints. Ordinary edits autosave after 15 seconds of inactivity, when switching apps or entering Terminal, and before file/project close, quit and explicit Git operations. Settings → Autosave controls the idle/focus triggers and idle interval. Cmd/Ctrl+S still saves manually. Autosave preserves undo and newer typing; conflicting/recovered/read-only buffers wait for review. Save failures leave a visible warning and Retry save, without overwriting another writer's changes. File moves/deletes and running-terminal termination retain their explicit decisions.
 
-Use Alt+Shift+click to add/remove individual carets, or document Find → Select all matches as cursors to edit every match, including regex matches. On macOS, Ctrl+G adds the next occurrence, Cmd+Ctrl+G selects all and Ctrl+Shift+G deselects the last. Windows/Linux use Alt+J, Ctrl+Alt+Shift+J and Alt+Shift+J. Escape returns to one caret. The same find controls work in side-by-side and inline diffs; use Edit file to change the working file.
+Use Alt+Shift+click to add/remove individual carets, or document Find → Select all to edit every match, including regex matches. On macOS, Ctrl+G adds the next occurrence, Cmd+Ctrl+G selects all and Ctrl+Shift+G deselects the last. Windows/Linux use Alt+J, Ctrl+Alt+Shift+J and Alt+Shift+J. Escape returns to one caret. The same find controls work in side-by-side and inline diffs; use Edit file to change the working file.
 
 Explorer Search and Quick open support literal or regex queries. Content search uses Rust regex syntax, with invalid patterns shown inline. Regex replacement supports $1, ${name} and $$; project replacements require file selection and visual diff preview, and changed revisions are refused. An unrelated process can still race the final filesystem replacement; no unconditional compare-and-swap is claimed.
 
@@ -213,6 +225,9 @@ Configure or disable Double Shift as `Shift Shift` in Keyboard shortcuts. Holdin
 Shift or using it with other keys does not open the picker.
 Quick open remembers Regex and Include ignored across reopening and app restarts.
 Use ↑/↓ to choose a result and Enter to open it, including after changing either option.
+Choose **Show in Explorer** or press **Cmd+Enter** (**Ctrl+Enter** on Windows/Linux)
+to expand the file's parent folders and select it in Explorer while keeping the
+current editor tab. Explorer switches to Files and becomes visible if hidden.
 Terminal programs receive ordinary mouse gestures normally. Hold Shift while
 dragging over visible terminal text to select it through xterm; releasing the
 mouse with a nonempty selection opens Quick open with that text. Empty clicks,

@@ -109,11 +109,12 @@ impl Workspace {
         Ok(task)
     }
     pub(crate) fn operations_busy(&self) -> bool {
-        self.activity.load(std::sync::atomic::Ordering::SeqCst) != 0
-            || self
-                .jobs
-                .git_active
-                .load(std::sync::atomic::Ordering::SeqCst)
+        self.activity.load(std::sync::atomic::Ordering::SeqCst) != 0 || self.jobs.git_active()
+    }
+    pub(crate) fn close_blocked_by_operation(&self) -> bool {
+        // Detached Git reads can finish after the window disappears. Their
+        // publication already revalidates the live workspace and closing flag.
+        self.activity.load(std::sync::atomic::Ordering::SeqCst) != 0 || self.jobs.git_mutating()
     }
     pub fn relocated(path: &Path, previous: &Project) -> Result<Self> {
         let mut next = Self::open(path, &[])?;
@@ -198,7 +199,10 @@ impl Workspace {
         let mut truncated = false;
         #[cfg(not(windows))]
         for e in dir.entries()? {
-            let e = e?;
+            let e = match e {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                entry => entry?,
+            };
             if [".git", ".agent-workspace"]
                 .iter()
                 .any(|name| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
@@ -210,7 +214,10 @@ impl Workspace {
                 break;
             }
             let path = base.join(e.file_name());
-            let kind = e.file_type()?;
+            let kind = match e.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind?,
+            };
             let kind = if kind.is_symlink() {
                 "link"
             } else if kind.is_dir() {
@@ -228,10 +235,7 @@ impl Workspace {
                 kind: kind.into(),
             });
         }
-        out.sort_by(|a, b| {
-            (a.kind != "directory", a.name.to_lowercase())
-                .cmp(&(b.kind != "directory", b.name.to_lowercase()))
-        });
+        out.sort_by_cached_key(|entry| (entry.kind != "directory", entry.name.to_lowercase()));
         Ok(Response::Entries {
             entries: out,
             truncated,

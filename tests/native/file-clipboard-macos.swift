@@ -44,6 +44,12 @@ while let line = readLine(), let data = line.data(using: .utf8), let command = t
         let matches = actual == expected && actual.allSatisfy { $0.hasPrefix(root) }
         if matches { ownedCount = board.changeCount }
         output(["matches": matches, "count": actual.count])
+    case "verify-text":
+        let actual = board.string(forType: .string) ?? ""
+        let expected = command["text"] as? String ?? ""
+        let matches = !expected.isEmpty && (command["contains"] as? Bool == true ? actual.contains(expected) : actual == expected)
+        if matches { ownedCount = board.changeCount }
+        output(["matches": matches])
     case "restore": output(["restored": restore()]); exit(0)
     default: output(["error": "Unknown test action"])
     }

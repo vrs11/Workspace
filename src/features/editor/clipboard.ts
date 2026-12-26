@@ -1,5 +1,7 @@
-import type { Uri } from "monaco-editor";
+import type { Uri, editor } from "monaco-editor";
+import { generateDataToCopyAndStoreInMemory } from "monaco-editor/editor/browser/controller/editContext/clipboardUtils.js";
 import { call, rpc } from "../../shared/ipc/client";
+import { perform } from "../../shared/state/store";
 // A desktop clipboard service avoids browser permission popovers, including
 // WebKit's asynchronous write-on-every-keydown workaround. Resources/find text
 // are transient editor metadata; neither is persisted or treated as file input.
@@ -39,3 +41,19 @@ export const clipboardService = {
     resourceText = "";
   },
 };
+
+export function copyEditor(view: editor.ICodeEditor) {
+  const viewModel = (
+    view as editor.ICodeEditor & {
+      _getViewModel(): object | null;
+    }
+  )._getViewModel();
+  if (!viewModel) return;
+  const { dataToCopy } = generateDataToCopyAndStoreInMemory(
+    viewModel,
+    undefined,
+    /Firefox/.test(navigator.userAgent),
+  );
+  if (dataToCopy.text)
+    void perform(() => clipboardService.writeText(dataToCopy.text));
+}

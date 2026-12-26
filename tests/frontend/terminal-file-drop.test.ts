@@ -25,10 +25,12 @@ const engine = vi.hoisted(() => ({ paste: vi.fn(), focus: vi.fn() }));
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     options = {};
+    textarea = document.createElement("textarea");
     modes = { mouseTrackingMode: "none" };
     clearSelection() {}
     parser = { registerOscHandler: () => ({ dispose() {} }) };
     onData = () => ({ dispose() {} });
+    onKey = () => ({ dispose() {} });
     onBinary = () => ({ dispose() {} });
     onSelectionChange = () => ({ dispose() {} });
     getSelection = () => "";

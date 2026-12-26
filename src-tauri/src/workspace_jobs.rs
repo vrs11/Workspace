@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicU8, AtomicU32, Ordering},
     },
 };
 
@@ -18,7 +18,21 @@ use std::{
 pub(crate) struct Jobs {
     git: Arc<tokio::sync::Mutex<()>>,
     search: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) git_active: AtomicBool,
+    git_activity: AtomicU8,
+}
+
+const GIT_IDLE: u8 = 0;
+const GIT_READ: u8 = 1;
+const GIT_MUTATION: u8 = 2;
+
+impl Jobs {
+    pub(crate) fn git_active(&self) -> bool {
+        self.git_activity.load(Ordering::SeqCst) != GIT_IDLE
+    }
+
+    pub(crate) fn git_mutating(&self) -> bool {
+        self.git_activity.load(Ordering::SeqCst) == GIT_MUTATION
+    }
 }
 
 fn with_host<T>(host: &Arc<Mutex<Host>>, work: impl FnOnce(&mut Host) -> Result<T>) -> Result<T> {
@@ -195,7 +209,7 @@ impl Drop for ActiveGit {
         if let Some(files) = &self.files {
             files.store(0, Ordering::SeqCst);
         }
-        self.jobs.git_active.store(false, Ordering::SeqCst);
+        self.jobs.git_activity.store(GIT_IDLE, Ordering::SeqCst);
     }
 }
 
@@ -217,6 +231,29 @@ pub(crate) async fn git(
     })
     .await
     .map_err(|_| AppError::new("internal", "Git worker failed"))?
+}
+
+pub(crate) async fn repositories(host: Arc<Mutex<Host>>, scope: String) -> Result<Response> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mut task, exe, version) = with_host(&host, |host| {
+            let exe = host.tool("git")?;
+            let workspace = host.project(&scope, true, false)?;
+            Ok((
+                workspace.task()?,
+                exe,
+                workspace.search_generation.load(Ordering::SeqCst),
+            ))
+        })?;
+        let response = task.git_repositories(&exe)?;
+        with_host(&host, |host| {
+            let workspace = host.project(&scope, true, false)?;
+            validate_task(workspace, &task, version)?;
+            workspace.entries.extend(task.entries.drain());
+            Ok(response)
+        })
+    })
+    .await
+    .map_err(|_| AppError::new("internal", "Repository discovery worker failed"))?
 }
 
 fn run_git(
@@ -272,7 +309,10 @@ fn run_git(
             } else {
                 None
             };
-            jobs.git_active.store(true, Ordering::SeqCst);
+            jobs.git_activity.store(
+                if mutation { GIT_MUTATION } else { GIT_READ },
+                Ordering::SeqCst,
+            );
             let active = ActiveGit {
                 jobs: jobs.clone(),
                 files,

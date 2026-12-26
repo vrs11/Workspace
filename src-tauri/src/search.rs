@@ -78,37 +78,62 @@ pub(crate) fn search_with_progress(
     let mut count = 0;
     let mut truncated = false;
     let mut delivered = 0;
-    let walker = ignore::WalkBuilder::new(&w.project.root)
+    let literal_name = query.to_lowercase();
+    let mut walker = ignore::WalkBuilder::new(&w.project.root);
+    walker
+        .standard_filters(!ignored)
         .hidden(false)
-        .git_ignore(!ignored)
-        .git_exclude(!ignored)
-        .ignore(!ignored)
         .follow_links(false)
         .filter_entry(|e| {
             ![".git", ".agent-workspace"]
                 .iter()
                 .any(|name| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        })
-        .build();
-    for entry in walker {
+        });
+    // Visit the project root and its immediate folders first. A large ignored
+    // dependency or output tree must not use the budget before its neighbors.
+    const SHALLOW_DEPTH: usize = 2;
+    let shallow = names.then(|| walker.clone().max_depth(Some(SHALLOW_DEPTH)).build());
+    let entries = shallow
+        .into_iter()
+        .flatten()
+        .map(|entry| (true, entry))
+        .chain(walker.build().map(|entry| (false, entry)));
+    let mut scanning_shallow = names;
+    for (shallow, entry) in entries {
         if cancel.load(Ordering::SeqCst) != generation {
             return Err(AppError::new("cancelled", "Search cancelled"));
         }
-        if results.len() >= delivered + 50 {
+        if results.len() >= delivered + 50
+            || (scanning_shallow && !shallow && delivered < results.len())
+        {
             publish(w, &results[delivered..])?;
             delivered = results.len();
         }
+        scanning_shallow = shallow;
         if cancel.load(Ordering::SeqCst) != generation {
             return Err(AppError::new("cancelled", "Search cancelled"));
         }
-        count += 1;
         if results.len() >= 1000 || count >= 100_000 || start.elapsed() > Duration::from_secs(10) {
             truncated = true;
             break;
         }
-        let entry = entry.map_err(|_| {
-            AppError::new("permissionDenied", "Some search paths could not be read")
-        })?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if names => {
+                truncated = true;
+                continue;
+            }
+            Err(_) => {
+                return Err(AppError::new(
+                    "permissionDenied",
+                    "Some search paths could not be read",
+                ));
+            }
+        };
+        if names && !shallow && entry.depth() <= SHALLOW_DEPTH {
+            continue;
+        }
+        count += 1;
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -121,7 +146,7 @@ pub(crate) fn search_with_progress(
         let path = security::display(&relative);
         if names {
             if name_pattern.as_ref().map_or_else(
-                || path.to_lowercase().contains(&query.to_lowercase()),
+                || path.to_lowercase().contains(&literal_name),
                 |pattern| pattern.is_match(&path),
             ) {
                 let id = w.register(relative);

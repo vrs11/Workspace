@@ -166,6 +166,12 @@ fn status_and_queued_git_jobs_leave_open_and_save_available() {
         repository: None,
     });
     f.blocked();
+    {
+        let host = f.host.lock().unwrap();
+        let workspace = host.workspace.as_ref().unwrap();
+        assert!(workspace.operations_busy());
+        assert!(!workspace.close_blocked_by_operation());
+    }
     let queued = f.start(Request::GitList {
         scope: f.scope.clone(),
         kind: "history".into(),
@@ -211,6 +217,15 @@ fn slow_fetch_leaves_open_save_and_checkpoint_available() {
         operation: "fetch".into(),
     });
     f.blocked();
+    assert!(
+        f.host
+            .lock()
+            .unwrap()
+            .workspace
+            .as_ref()
+            .unwrap()
+            .close_blocked_by_operation()
+    );
     f.save_while_blocked("saved during fetch\n");
     {
         let mut host = f.host.try_lock().unwrap();

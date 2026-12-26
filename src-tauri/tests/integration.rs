@@ -493,6 +493,77 @@ mod metadata_consent {
     }
     #[cfg(target_os = "macos")]
     #[test]
+    fn os_provenance_does_not_block_repeated_saves_or_metadata_loss_approval() {
+        for other_metadata in [false, true] {
+            let mut f = Fixture::new();
+            f.write("provenance.txt", "original");
+            let path = f.root.join("provenance.txt");
+            // Protected provenance is OS-assigned. A successful set does not
+            // guarantee this value was installed; neither case may block save.
+            xattr::set(
+                &path,
+                "com.apple.provenance",
+                &[1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            )
+            .unwrap();
+            xattr::set(&path, "com.apple.quarantine", b"0081;65000000;Fixture;").unwrap();
+            let quarantine = xattr::get(&path, "com.apple.quarantine").unwrap();
+            if other_metadata {
+                xattr::set(&path, ATTR, b"needs consent").unwrap();
+            }
+            let d = open(&mut f, "provenance.txt");
+            if other_metadata {
+                let warning = d.metadata.as_ref().unwrap();
+                assert_eq!(warning.items, [ATTR]);
+                f.w.allow_metadata_loss(&d.id, &warning.review).unwrap();
+            } else {
+                assert!(d.readonly.is_none());
+                assert!(d.metadata.is_none());
+            }
+            let mut baseline = d.baseline;
+            for revision in 1..=3 {
+                let text = format!("edited {revision}");
+                f.w.save(&d.id, &text, revision, &baseline, &f.storage)
+                    .unwrap();
+                baseline = hash(text.as_bytes());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+                assert_eq!(
+                    xattr::get(&path, "com.apple.quarantine").unwrap(),
+                    quarantine
+                );
+                assert!(xattr::get(&path, ATTR).unwrap().is_none());
+                assert!(f.w.documents[&d.id].dto.metadata.is_none());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn downloaded_text_is_editable_with_quarantine_and_finder_metadata_intact() {
+        let mut f = Fixture::new();
+        let name = "handoff.md";
+        f.write(name, "original");
+        let path = f.root.join(name);
+        let mut finder_info = [0; 32];
+        finder_info[..4].copy_from_slice(b"TEXT");
+        let attributes: [(&str, &[u8]); 2] = [
+            ("com.apple.quarantine", b"0081;65000000;Fixture;"),
+            ("com.apple.FinderInfo", &finder_info),
+        ];
+        for (key, value) in attributes {
+            xattr::set(&path, key, value).unwrap();
+        }
+        let d = open(&mut f, name);
+        assert!(d.readonly.is_none());
+        assert!(d.metadata.is_none());
+        f.w.save(&d.id, "edited", 1, &d.baseline, &f.storage)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        for (key, value) in attributes {
+            assert_eq!(xattr::get(&path, key).unwrap().as_deref(), Some(value));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
     fn oversized_preserved_attribute_stays_bounded_and_requires_metadata_review() {
         let mut f = Fixture::new();
         f.write("large-macl", "original");
@@ -1076,6 +1147,43 @@ fn native_search_handles_ignore_rules_binary_files_and_cancellation() {
         .unwrap_err()
         .code,
         "cancelled"
+    );
+}
+#[test]
+fn quick_open_finds_ignored_hidden_files_before_deep_matches() {
+    use std::sync::{Arc, atomic::AtomicU32};
+    let mut f = Fixture::new();
+    f.write(".gitignore", ".tmp/\n");
+    std::fs::create_dir_all(f.root.join("dependencies/package/nested")).unwrap();
+    std::fs::create_dir(f.root.join(".tmp")).unwrap();
+    f.write("dependencies/package/nested/tmp.txt", "");
+    f.write(".tmp/tmp.txt", "");
+    let search = |f: &mut Fixture, ignored| {
+        let Response::Search { matches, .. } = agent_workspace::search::search(
+            &mut f.w,
+            "tmp.txt",
+            true,
+            ignored,
+            false,
+            1,
+            Arc::new(AtomicU32::new(1)),
+            None,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        matches
+            .into_iter()
+            .map(|m| m.path.replace('\\', "/"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        search(&mut f, false),
+        ["dependencies/package/nested/tmp.txt"]
+    );
+    assert_eq!(
+        search(&mut f, true),
+        [".tmp/tmp.txt", "dependencies/package/nested/tmp.txt"]
     );
 }
 #[test]
@@ -2284,8 +2392,25 @@ fn nested_repository_selection_never_aggregates_the_parent_index() {
     run(&f.git, &nested, &["init", "-b", "child"]);
     std::fs::write(nested.join("child"), "child work\n").unwrap();
     f.write("parent", "parent work\n");
-    let selected = f.w.register("nested".into());
-    let Response::GitStatus { status } = f.w.git_status(&f.git, Some(&selected)).unwrap() else {
+    let Response::GitRepositories {
+        repositories,
+        truncated,
+    } = f.w.git_repositories(&f.git).unwrap()
+    else {
+        panic!()
+    };
+    assert!(!truncated);
+    assert_eq!(
+        repositories
+            .iter()
+            .map(|repo| repo.path.as_str())
+            .collect::<Vec<_>>(),
+        ["", "nested"]
+    );
+    let Response::GitStatus { status } =
+        f.w.git_status(&f.git, Some(&repositories[1].entry))
+            .unwrap()
+    else {
         panic!()
     };
     assert_eq!(status.branch, "child");
@@ -2330,6 +2455,11 @@ fn submodule_selection_uses_its_git_file_and_keeps_the_superproject_index() {
     f.commit();
     let parent_index = run(&f.git, &f.root, &["ls-files", "--stage"]);
     assert!(f.root.join("module/.git").is_file());
+    let Response::GitRepositories { repositories, .. } = f.w.git_repositories(&f.git).unwrap()
+    else {
+        panic!()
+    };
+    assert!(repositories.iter().any(|repo| repo.path == "module"));
     std::fs::write(f.root.join("module/child"), "submodule work\n").unwrap();
     let selected = f.w.register("module".into());
     let Response::GitStatus { status } = f.w.git_status(&f.git, Some(&selected)).unwrap() else {
@@ -2737,7 +2867,8 @@ fn explorer_git_colors_prioritize_conflicts_and_use_literal_filename_bytes() {
 }
 
 #[test]
-fn explorer_git_colors_refuse_unknown_ids_and_do_not_escape_selected_repository() {
+fn explorer_git_colors_follow_each_repository_and_stay_inside_workspace() {
+    use agent_workspace::dto::GitFileStatus::{Modified, Untracked};
     let mut f = Fixture::new();
     assert_eq!(
         f.w.git_decorations(&f.git, &["unknown".into()])
@@ -2751,26 +2882,47 @@ fn explorer_git_colors_refuse_unknown_ids_and_do_not_escape_selected_repository(
             .code,
         "resourceLimit"
     );
+    f.write(".gitignore", "nested/\n");
     std::fs::create_dir(f.root.join("nested")).unwrap();
     run(&f.git, &f.root.join("nested"), &["init", "-b", "main"]);
     f.write("outside.txt", "outer\n");
     f.write("nested/inside.txt", "inner\n");
-    let nested = f.w.register(PathBuf::from("nested"));
-    f.w.git_root(&f.git, Some(&nested)).unwrap();
-    assert_eq!(
-        explorer_statuses(&mut f, &["outside.txt", "nested/inside.txt"]).len(),
-        1
+    run(&f.git, &f.root.join("nested"), &["add", "inside.txt"]);
+    run(
+        &f.git,
+        &f.root.join("nested"),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "child base",
+        ],
     );
-    let nested = Workspace::open(&f.root.join("nested"), &[]).unwrap();
+    f.write("nested/inside.txt", "inner changed\n");
+    let nested = f.w.register(PathBuf::from("nested"));
+    for selected in [None, Some(nested.as_str())] {
+        f.w.git_root(&f.git, selected).unwrap();
+        let decorations =
+            explorer_statuses(&mut f, &["outside.txt", "nested", "nested/inside.txt"]);
+        assert_eq!(
+            decorations.iter().map(|d| d.status).collect::<Vec<_>>(),
+            [Untracked, Modified, Modified]
+        );
+    }
     // Plain subfolders must not silently operate on a repository above the workspace.
     std::fs::create_dir(f.root.join("plain")).unwrap();
     let mut plain = Workspace::open(&f.root.join("plain"), &[]).unwrap();
     let id = plain.register(PathBuf::from("file"));
-    assert_eq!(
-        plain.git_decorations(&f.git, &[id]).unwrap_err().code,
-        "scope"
-    );
-    drop(nested);
+    let Response::GitDecorations { decorations } = plain.git_decorations(&f.git, &[id]).unwrap()
+    else {
+        panic!()
+    };
+    assert!(decorations.is_empty());
 }
 
 #[cfg(unix)]

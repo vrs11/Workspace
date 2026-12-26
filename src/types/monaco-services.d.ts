@@ -28,3 +28,22 @@ declare module "monaco-editor/editor/browser/editorExtensions.js" {
     }[];
   };
 }
+declare module "monaco-editor/editor/browser/controller/editContext/clipboardUtils.js" {
+  export function generateDataToCopyAndStoreInMemory(
+    viewModel: object,
+    id: undefined,
+    firefox: boolean,
+  ): { dataToCopy: { text: string } };
+}
+
+declare module "monaco-editor/editor/contrib/clipboard/browser/clipboard.js" {
+  export const CopyAction:
+    | {
+        addImplementation(
+          priority: number,
+          name: string,
+          implementation: () => boolean,
+        ): { dispose: () => void };
+      }
+    | undefined;
+}

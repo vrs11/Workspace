@@ -126,6 +126,7 @@ beforeEach(() => {
   useApp.setState({
     project: { id: "p", root: "/fixture", name: "fixture", trusted: true },
     explorerExpanded: [src.id, nested.id, other.id],
+    explorerReveal: null,
     docs: {},
     tabs: [],
     active: null,
@@ -157,6 +158,30 @@ beforeEach(() => {
     }
     throw Error("Unexpected call: " + request.type);
   });
+});
+
+it("keeps visible rows when a stale empty listing arrives after a newer refresh", async () => {
+  await mount();
+  const stale = deferred<Response>();
+  const original = vi.mocked(call).getMockImplementation()!;
+  let waiting = false;
+  vi.mocked(call).mockImplementation(async (request, type) => {
+    if (request.type === "list" && request.parent === null && !waiting) {
+      waiting = true;
+      return (await stale.promise) as never;
+    }
+    return original(request, type);
+  });
+  await act(async () => window.dispatchEvent(new Event("workspace-refresh")));
+  expect(waiting).toBe(true);
+  listings.root = [...listings.root, entry("newly-visible.txt")];
+  await act(async () => window.dispatchEvent(new Event("workspace-refresh")));
+  await screen.findByText("newly-visible.txt");
+  await act(async () =>
+    stale.resolve({ type: "entries", entries: [], truncated: false }),
+  );
+  expect(screen.getByText("newly-visible.txt")).toBeVisible();
+  expect(screen.getByText("src")).toBeVisible();
 });
 
 it("reveals a created folder in the selected parent and rejects an older refresh result", async () => {
@@ -300,6 +325,79 @@ it("still scrolls to the active editor file when Reveal is used after renaming",
     align: "center",
   });
   expect(focused()).toBe("keep.txt");
+});
+
+it("expands, selects and scrolls to a Quick open target while preserving the active editor", async () => {
+  await mount();
+  const original = vi.mocked(call).getMockImplementation()!;
+  vi.mocked(call).mockImplementation(async (request, type) =>
+    request.type === "revealEntry"
+      ? ({
+          type: "entries",
+          entries: [src, nested, child],
+          truncated: false,
+        } as never)
+      : original(request, type),
+  );
+  const tabs = [
+    {
+      id: "current",
+      kind: "editor" as const,
+      entry: keep.id,
+      title: keep.name,
+    },
+  ];
+  await act(async () => {
+    useApp.setState({
+      explorerExpanded: [],
+      tabs,
+      active: "current",
+      explorerReveal: { scope: "p", entry: child.id },
+    });
+  });
+  await waitFor(() => expect(selected()).toEqual(["child.txt"]));
+  expect(expanded()).toEqual(new Set([src.id, nested.id]));
+  expect(focused()).toBe("child.txt");
+  expect(screen.getByRole("tree")).toHaveFocus();
+  expect(scrollToIndex).toHaveBeenCalledWith(expect.any(Number), {
+    align: "center",
+  });
+  expect(useApp.getState().tabs).toBe(tabs);
+  expect(useApp.getState().active).toBe("current");
+  expect(useApp.getState().explorerReveal).toBeNull();
+  expect(loadDocument).not.toHaveBeenCalled();
+});
+
+it("keeps the newest Quick open reveal when an older location lookup finishes later", async () => {
+  await mount();
+  const stale = deferred<Response>();
+  const original = vi.mocked(call).getMockImplementation()!;
+  vi.mocked(call).mockImplementation(async (request, type) => {
+    if (request.type === "revealEntry")
+      return (
+        request.entry === child.id
+          ? await stale.promise
+          : { type: "entries", entries: [other, keep], truncated: false }
+      ) as never;
+    return original(request, type);
+  });
+  await act(async () =>
+    useApp.getState().set({ explorerReveal: { scope: "p", entry: child.id } }),
+  );
+  await act(async () =>
+    useApp.getState().set({ explorerReveal: { scope: "p", entry: keep.id } }),
+  );
+  await waitFor(() => expect(selected()).toEqual(["keep.txt"]));
+  await act(async () =>
+    stale.resolve({
+      type: "entries",
+      entries: [src, nested, child],
+      truncated: false,
+    }),
+  );
+  expect(selected()).toEqual(["keep.txt"]);
+  expect(focused()).toBe("keep.txt");
+  expect(loadDocument).not.toHaveBeenCalled();
 });
 
 it("keeps renamed folders and their descendants expanded using fresh native IDs, preserving unrelated branches", async () => {

@@ -477,11 +477,21 @@ try {
     if (!String(error).includes("Channel closed")) throw error;
     bCloseError = String(error);
   }
+  await until(async () => {
+    if (!(await browser.getWindowHandles()).includes(second)) return true;
+    try {
+      const error = await browser.execute(
+        () => document.querySelector(".question-error")?.textContent,
+      );
+      if (error) throw Error(`Confirming close failed: ${error}`);
+    } catch (error) {
+      if (!/Channel closed|No window could be found/.test(String(error)))
+        throw error;
+      bCloseError = String(error);
+    }
+    return false;
+  }, "only B closed");
   await focus("main");
-  await until(
-    async () => (await browser.getWindowHandles()).length === 1,
-    "only B closed",
-  );
   if (bCloseError) receipt.bTransportClosedWithWindow = bCloseError;
   if (
     !readFileSync(join(fixture.roots[1], "hello.ts"), "utf8").includes(
@@ -524,7 +534,9 @@ try {
   } catch (error) {
     if (
       alive() &&
-      !/Channel closed|fetch failed|ECONNREFUSED|UND_ERR_SOCKET/.test(String(error))
+      !/Channel closed|fetch failed|ECONNREFUSED|UND_ERR_SOCKET/.test(
+        String(error),
+      )
     )
       throw error;
     receipt.finalTransportClosedWithProcess = true;

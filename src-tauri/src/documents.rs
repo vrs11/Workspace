@@ -854,6 +854,9 @@ fn atomic_replace_reviewed(
                 return Err(crate::document_metadata::changed());
             }
             for key in original.list_xattr()? {
+                if crate::document_metadata::is_os_managed(&key) {
+                    continue;
+                }
                 if !crate::document_metadata::can_preserve(&original, &key)? {
                     // Only explicitly reviewed attributes may be omitted.
                     if approval.is_some() {
@@ -870,7 +873,10 @@ fn atomic_replace_reviewed(
                 if crate::document_metadata::read_preserved(&f, &key)? != value {
                     return Err(AppError::new(
                         "unsupported",
-                        "File metadata could not be preserved exactly; original retained",
+                        format!(
+                            "File metadata ({}) could not be preserved exactly; original retained",
+                            key.to_string_lossy().escape_debug()
+                        ),
                     ));
                 }
             }
@@ -960,6 +966,52 @@ mod tests {
         assert_eq!(
             root.join("file").metadata().unwrap().permissions().mode() & 0o777,
             0o755
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires AW_PROVENANCE_FIXTURE created under another macOS provenance identity"]
+    fn foreign_provenance_reaches_commit_without_modifying_the_fixture() {
+        use std::{cell::Cell, os::unix::fs::MetadataExt};
+        use xattr::FileExt;
+        let path = std::path::PathBuf::from(
+            std::env::var_os("AW_PROVENANCE_FIXTURE").expect("AW_PROVENANCE_FIXTURE required"),
+        );
+        let parent =
+            Dir::open_ambient_dir(path.parent().unwrap(), cap_std::ambient_authority()).unwrap();
+        let leaf = Path::new(path.file_name().unwrap());
+        let original = security::open_read(&parent, leaf).unwrap();
+        let provenance = original.get_xattr("com.apple.provenance").unwrap();
+        assert!(provenance.is_some(), "Fixture must have OS provenance");
+        let probe = tempfile::tempfile_in(path.parent().unwrap()).unwrap();
+        assert_ne!(
+            provenance,
+            probe.get_xattr("com.apple.provenance").unwrap(),
+            "Fixture must have different provenance from files created by this test process"
+        );
+        let (bytes, metadata) = read_file(&parent, leaf, EDIT_LIMIT + 1).unwrap();
+        let reached_commit = Cell::new(false);
+        let error =
+            atomic_replace_with_hook(&parent, leaf, &bytes, b"edited", &metadata, |phase| {
+                if phase == 3 {
+                    reached_commit.set(true);
+                    // Stop before rename: the supplied real file is never modified.
+                    return Err(AppError::new(
+                        "testBeforeCommit",
+                        "Stopped before replacement",
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(reached_commit.get(), "Save was blocked: {error:?}");
+        assert_eq!(error.code, "testBeforeCommit");
+        let (after, after_metadata) = read_file(&parent, leaf, EDIT_LIMIT + 1).unwrap();
+        assert_eq!(after, bytes);
+        assert_eq!(after_metadata.ino(), metadata.ino());
+        assert_eq!(
+            original.get_xattr("com.apple.provenance").unwrap(),
+            provenance
         );
     }
     #[cfg(unix)]

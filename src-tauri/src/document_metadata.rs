@@ -13,12 +13,31 @@ use std::{
 use xattr::FileExt;
 
 // These small attributes can be copied and verified during atomic replacement.
-// MACL is normal OS metadata on files handed between Finder and applications;
-// it must not become a read-only/loss warning merely because a file was dragged.
 const PRESERVED_ATTRIBUTE_LIMIT: usize = 64 * 1024;
+/// Provenance is assigned by macOS to the process creating the replacement.
+/// fsetxattr can succeed without changing it. It is not document metadata that
+/// an editor can copy or promise to retain byte for byte. Never strip it either.
+pub(crate) fn is_os_managed(key: &std::ffi::OsStr) -> bool {
+    cfg!(target_os = "macos") && key == "com.apple.provenance"
+}
+
 pub(crate) fn can_preserve(file: &File, key: &std::ffi::OsStr) -> Result<bool> {
-    let known =
-        key == "com.apple.provenance" || (cfg!(target_os = "macos") && key == "com.apple.macl");
+    if is_os_managed(key) {
+        return Ok(false);
+    }
+    let known = key == "com.apple.provenance"
+        || (cfg!(target_os = "macos")
+            && matches!(
+                key.to_str(),
+                Some(
+                    "com.apple.macl"
+                        | "com.apple.quarantine"
+                        | "com.apple.FinderInfo"
+                        | "com.apple.metadata:_kMDItemUserTags"
+                        | "com.apple.metadata:kMDItemWhereFroms"
+                        | "com.apple.metadata:kMDItemFinderComment"
+                )
+            ));
     if !known {
         return Ok(false);
     }
@@ -130,6 +149,9 @@ pub(crate) fn inspect(file: &File) -> Result<Review> {
     let mut preserved = Vec::new();
     let mut total = 0;
     for key in file.list_xattr()? {
+        if is_os_managed(&key) {
+            continue;
+        }
         if can_preserve(file, &key)? {
             preserved.push(key);
             continue;
@@ -150,9 +172,8 @@ pub(crate) fn inspect(file: &File) -> Result<Review> {
         hash.update(&(key.as_bytes().len() as u64).to_le_bytes());
         hash.update(key.as_bytes());
     }
-    // Also detect OS-managed MACL/provenance updates if a writer changes an
-    // attribute without advancing the ordinary file timestamps. Only these two
-    // known, small values are read, each bounded before allocation.
+    // Detect updates to preserved attributes even without a timestamp change.
+    // Each value is bounded before allocating its buffer.
     for key in &preserved {
         hash.update(&(key.as_bytes().len() as u64).to_le_bytes());
         hash.update(key.as_bytes());
@@ -301,4 +322,34 @@ fn clear_acl(_: &File) -> Result<()> {
         "unsupported",
         "ACL replacement is unavailable",
     ))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provenance_neither_requires_loss_approval_nor_claims_bytewise_preservation() {
+        let file = tempfile::tempfile().unwrap();
+        let key = std::ffi::OsStr::new("com.apple.provenance");
+        // macOS may replace or ignore this value. The editor must not depend on
+        // it accepting writes, or on every process receiving the same value.
+        file.set_xattr(key, &[1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+            .unwrap();
+        assert!(!can_preserve(&file, key).unwrap());
+        assert!(read_preserved(&file, key).is_err());
+        let review = inspect(&file).unwrap();
+        assert!(review.warning().is_none());
+
+        file.set_xattr("user.workspace-test", b"requires approval")
+            .unwrap();
+        let warning = inspect(&file).unwrap().warning().unwrap();
+        assert_eq!(warning.items, ["user.workspace-test"]);
+        // A temporary replacement's OS provenance must not be stripped or
+        // mistaken for newly inherited, unapproved document metadata.
+        let replacement = tempfile::tempfile().unwrap();
+        let provenance = replacement.get_xattr(key).unwrap();
+        review.prepare_replacement(&replacement).unwrap();
+        assert_eq!(replacement.get_xattr(key).unwrap(), provenance);
+    }
 }

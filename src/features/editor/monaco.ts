@@ -1,7 +1,8 @@
 import { StandaloneServices } from "monaco-editor/editor/standalone/browser/standaloneServices.js";
 import { installEditorKeymap } from "./keymap";
 import { registerLanguages } from "./languages";
-import { clipboardService } from "./clipboard";
+import { clipboardService, copyEditor } from "./clipboard";
+import { CopyAction } from "monaco-editor/editor/contrib/clipboard/browser/clipboard.js";
 import { editorLayoutService } from "./interactions";
 import { installWorkerLifetime } from "./workerLifetime";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
@@ -36,10 +37,19 @@ StandaloneServices.initialize({
   }),
 });
 registerLanguages(monaco);
+const copy = CopyAction?.addImplementation(20000, "workspace-clipboard", () => {
+  const focused = monaco.editor
+    .getEditors()
+    .find((editor) => editor.hasTextFocus());
+  if (!focused) return false;
+  copyEditor(focused);
+  return true;
+});
 const disposeKeymap = installEditorKeymap(monaco);
 const disposeWorkerLifetime = installWorkerLifetime(monaco);
 if (import.meta.hot)
   import.meta.hot.dispose(() => {
+    copy?.dispose();
     disposeWorkerLifetime();
     disposeKeymap();
   });

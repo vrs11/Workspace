@@ -416,6 +416,34 @@ pub(crate) fn launch(app: &tauri::AppHandle, path: Option<String>) {
 pub(crate) fn install_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, MenuItemKind, Submenu};
     let menu = Menu::default(app)?;
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::menu::PredefinedMenuItem;
+        // AppKit's built-in actions target the WebView's DOM selection. Monaco
+        // and xterm own their selections, so dispatch these actions to the app.
+        let edit = Submenu::with_items(
+            app,
+            "Edit",
+            true,
+            &[
+                &PredefinedMenuItem::undo(app, None)?,
+                &PredefinedMenuItem::redo(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::cut(app, None)?,
+                &MenuItem::with_id(app, "edit.copy", "Copy", true, Some("Cmd+C"))?,
+                &PredefinedMenuItem::paste(app, None)?,
+                &MenuItem::with_id(app, "edit.selectAll", "Select All", true, Some("Cmd+A"))?,
+            ],
+        )?;
+        if let Some(position) = menu.items()?.iter().position(|item| {
+            matches!(item, MenuItemKind::Submenu(submenu) if submenu.text().is_ok_and(|text| text == "Edit"))
+        }) {
+            menu.remove_at(position)?;
+            menu.insert(&edit, position)?;
+        } else {
+            menu.append(&edit)?;
+        }
+    }
     let mut found = false;
     for item in menu.items()? {
         if let MenuItemKind::Submenu(file) = item {
@@ -464,18 +492,25 @@ pub(crate) fn install_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     menu.append(&Submenu::with_items(app, "Editor", true, &refs)?)?;
     app.set_menu(menu)?;
     app.on_menu_event(|app, event| {
-        if event.id().as_ref() == "workspace-new-window" {
+        let id = event.id().as_ref();
+        if id == "workspace-new-window" {
             launch(app, None);
-        } else if event.id().as_ref().starts_with("editor.")
-            || event.id().as_ref().starts_with("preview.")
-        {
-            if let Some(window) = app
-                .webview_windows()
-                .values()
-                .find(|window| window.is_focused().unwrap_or(false))
-            {
-                let _ = app.emit_to(window.label(), "editor-view-command", event.id().as_ref());
+            return;
+        }
+        let (channel, action) = match id {
+            "edit.copy" => ("workspace-edit-command", "copy"),
+            "edit.selectAll" => ("workspace-edit-command", "selectAll"),
+            _ if id.starts_with("editor.") || id.starts_with("preview.") => {
+                ("editor-view-command", id)
             }
+            _ => return,
+        };
+        if let Some(window) = app
+            .webview_windows()
+            .values()
+            .find(|window| window.is_focused().unwrap_or(false))
+        {
+            let _ = app.emit_to(window.label(), channel, action);
         }
     });
     Ok(())

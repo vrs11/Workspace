@@ -4,6 +4,8 @@ import { actionBindings } from "./keymap";
 import type * as Monaco from "monaco-editor";
 import { useApp } from "../../shared/state/store";
 import { registerSelectionReader } from "../../shared/selection";
+import { registerFocusedEdit } from "../../shared/focusedEdit";
+import { copyEditor } from "./clipboard";
 
 // All editors share the application viewport for transient widgets. Dock panes
 // deliberately clip their own contents; a tooltip must not inherit that clip.
@@ -44,6 +46,20 @@ export function installEditorInteractions(
 ) {
   const container = editor.getContainerDomNode();
   const disposables: Monaco.IDisposable[] = [];
+  let button: HTMLButtonElement | undefined;
+  const selectMatchesTitle = () => {
+    const keys = bindingsFor("monaco:workspace.selectAllOccurrences");
+    return `Select all occurrences as cursors${keys.length ? ` (${keys.join("; ")})` : ""}`;
+  };
+  const stopEdit = registerFocusedEdit((action) => {
+    if (!editor.hasTextFocus() || !editor.getModel()) return false;
+    if (action === "copy") copyEditor(editor);
+    else {
+      document.getSelection()?.removeAllRanges();
+      editor.trigger("workspace", "editor.action.selectAll", null);
+    }
+    return true;
+  });
   const stopSelection = registerSelectionReader(() => {
     if (!editor.hasTextFocus()) return null;
     const selection = editor.getSelection();
@@ -62,6 +78,7 @@ export function installEditorInteractions(
   };
   let actions: Monaco.IDisposable[] = [];
   const bindActions = () => {
+    if (button) button.title = selectMatchesTitle();
     actions.forEach((action) => action.dispose());
     actions = [];
     actions.push(
@@ -160,17 +177,28 @@ export function installEditorInteractions(
   };
   container.addEventListener("pointerdown", caretClick, true);
   container.addEventListener("mousedown", caretClick, true);
-  let button: HTMLButtonElement | undefined;
   let visibility: MutationObserver | undefined;
   const bind = () => {
     const actions = container.querySelector(".find-widget .find-actions");
-    if (!actions || button) return;
+    if (!actions) return;
+    if (button?.parentElement === actions) {
+      observer.disconnect();
+      return;
+    }
+    visibility?.disconnect();
+    button?.remove();
     button = document.createElement("button");
     button.type = "button";
-    button.className =
-      "button codicon codicon-selection workspace-select-matches";
-    button.title = `Select all matches as cursors (${bindingsFor("monaco:workspace.selectAllOccurrences").join("; ")})`;
-    button.setAttribute("aria-label", "Select all matches as cursors");
+    button.className = "button workspace-select-matches";
+    button.title = selectMatchesTitle();
+    button.setAttribute("aria-label", "Select all occurrences");
+    const icon = document.createElement("span");
+    icon.className = "codicon codicon-selection";
+    icon.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "workspace-select-matches-label";
+    label.textContent = "Select all";
+    button.append(icon, label);
     button.addEventListener("click", selectMatches);
     actions.append(button);
     const widget = actions.closest(".find-widget")!;
@@ -191,6 +219,12 @@ export function installEditorInteractions(
   observer.observe(container, { childList: true, subtree: true });
   bind();
   disposables.push(
+    editor.onDidChangeModel(() => {
+      // Reinstall if a reused editor's Find controls were recreated. Stop
+      // observing once attached so typing never scans the editor's DOM.
+      observer.observe(container, { childList: true, subtree: true });
+      bind();
+    }),
     editor.onDidChangeCursorSelection(() => {
       const selections = editor.getSelections() ?? [];
       const position = editor.getPosition();
@@ -204,6 +238,7 @@ export function installEditorInteractions(
     }),
   );
   return () => {
+    stopEdit();
     stopSelection();
     observer.disconnect();
     visibility?.disconnect();

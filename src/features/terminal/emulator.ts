@@ -10,11 +10,13 @@ import {
   writeTerminal,
   terminalInfoChanged,
 } from "../../shared/ipc/terminal";
-import { notice, reportError } from "../../shared/state/store";
+import { notice, perform, reportError } from "../../shared/state/store";
 import { installTerminalSelection } from "./selection";
 import { installTerminalFileDrops } from "./fileDrop";
 import { terminalOutput } from "./output";
 import { installTerminalPointerRecovery } from "./pointer";
+import { installTerminalTextInput } from "./textInput";
+import { registerFocusedEdit } from "../../shared/focusedEdit";
 export type Renderer = {
   host: HTMLDivElement;
   term: Terminal;
@@ -23,6 +25,7 @@ export type Renderer = {
   fit: () => void;
   paste: (text?: string) => Promise<void>;
   copy: () => Promise<void>;
+  selectAll: () => void;
   change: () => void;
   dispose: () => void;
   update: (s: Settings) => void;
@@ -54,6 +57,7 @@ export async function createRenderer(
   term.loadAddon(fit);
   term.loadAddon(search);
   term.open(host);
+  const stopTextInput = installTerminalTextInput(term);
   const stopSelection = installTerminalSelection(host, term, (query) =>
     dispatchCommand("app.quickOpen", query),
   );
@@ -127,6 +131,17 @@ export async function createRenderer(
       await rpc({ type: "clipboardWrite", text: term.getSelection() });
     term.focus();
   };
+  const selectAll = () => {
+    document.getSelection()?.removeAllRanges();
+    term.selectAll();
+    term.focus();
+  };
+  const stopEdit = registerFocusedEdit((action, focus) => {
+    if (focus !== term.textarea) return false;
+    if (action === "copy") void perform(copy);
+    else selectAll();
+    return true;
+  });
   const paste = async (text?: string) => {
     text ??= (await call({ type: "clipboardRead" }, "text")).text;
     if (encoder.encode(text).length > 1024 * 1024)
@@ -174,6 +189,7 @@ export async function createRenderer(
     info: initial,
     paste,
     copy,
+    selectAll,
     change: () => {},
     fit: () => {
       if (
@@ -217,6 +233,8 @@ export async function createRenderer(
     },
     dispose: () => {
       disposed = true;
+      stopTextInput();
+      stopEdit();
       stopPointerRecovery();
       output.dispose();
       stopSelection();

@@ -116,12 +116,19 @@ beforeEach(() => {
     busy: 0,
     settings: saved,
     notice: "",
+    explorerReveal: null,
   });
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.useRealTimers();
-  useApp.setState({ project: null, settings: null, busy: 0 });
+  useApp.setState({
+    project: null,
+    settings: null,
+    busy: 0,
+    explorerReveal: null,
+  });
 });
 const tick = () =>
   act(async () => {
@@ -154,6 +161,107 @@ it("searches the selected file text automatically and opens the keyboard-selecte
   await act(async () => {});
   expect(native.load).toHaveBeenCalledExactlyOnceWith("two");
   expect(opened).toHaveBeenCalledOnce();
+});
+it("sends the exact Quick Open input, including case, whitespace and punctuation", async () => {
+  render(<SearchPanel names />);
+  const input = screen.getByRole("combobox");
+  const query = "  MiXeD.tmp[1].TXT  ";
+  fireEvent.change(input, { target: { value: query } });
+  expect(input).toHaveValue(query);
+  await tick();
+  expect(native.call).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "search", query, regex: false }),
+    "search",
+  );
+});
+it("reveals the selected result with Show in Explorer without opening or navigating an editor", async () => {
+  const opened = vi.fn();
+  const tabs = [
+    {
+      id: "current",
+      kind: "editor" as const,
+      entry: "existing",
+      title: "existing.ts",
+    },
+  ];
+  const navigate = { entry: "existing", line: 7 };
+  useApp.setState({ tabs, active: "current", navigate });
+  render(<SearchPanel names initialQuery=".ts" onOpened={opened} />);
+  const button = screen.getByRole("button", { name: /Show in Explorer/ });
+  expect(button).toBeDisabled();
+  await tick();
+  fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+  fireEvent.click(button);
+  expect(useApp.getState().explorerReveal).toEqual({
+    scope: "p",
+    entry: "two",
+  });
+  expect(native.load).not.toHaveBeenCalled();
+  expect(useApp.getState().tabs).toBe(tabs);
+  expect(useApp.getState().active).toBe("current");
+  expect(useApp.getState().navigate).toBe(navigate);
+  expect(opened).toHaveBeenCalledOnce();
+});
+
+it.each([
+  { platform: "MacIntel", modifier: { metaKey: true } },
+  { platform: "Win32", modifier: { ctrlKey: true } },
+])(
+  "reveals with the platform modifier plus Enter on $platform, including outside input focus",
+  async ({ platform, modifier }) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const opened = vi.fn();
+    render(<SearchPanel names initialQuery=".ts" onOpened={opened} />);
+    await tick();
+    act(() => {
+      fireEvent.keyDown(document.body, { key: "ArrowDown" });
+      fireEvent.keyDown(document.body, { key: "Enter", ...modifier });
+    });
+    expect(useApp.getState().explorerReveal).toEqual({
+      scope: "p",
+      entry: "two",
+    });
+    const request = useApp.getState().explorerReveal;
+    fireEvent.keyDown(document.body, {
+      key: "Enter",
+      repeat: true,
+      ...modifier,
+    });
+    expect(useApp.getState().explorerReveal).toBe(request);
+    expect(native.load).not.toHaveBeenCalled();
+    expect(opened).toHaveBeenCalledOnce();
+  },
+);
+
+it("activates Show in Explorer with Enter when its button has focus", async () => {
+  render(<SearchPanel names initialQuery=".ts" />);
+  await tick();
+  const button = screen.getByRole("button", { name: /Show in Explorer/ });
+  button.focus();
+  fireEvent.keyDown(button, { key: "Enter" });
+  expect(useApp.getState().explorerReveal).toEqual({
+    scope: "p",
+    entry: "one",
+  });
+  expect(native.load).not.toHaveBeenCalled();
+});
+
+it("does not reveal an empty result or let modifier Enter escape a newer modal", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  render(<SearchPanel names initialQuery=".ts" />);
+  fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
+  expect(useApp.getState().explorerReveal).toBeNull();
+  await tick();
+  const blocker = document.createElement("div");
+  blocker.className = "dialog-content";
+  blocker.setAttribute("role", "dialog");
+  document.body.append(blocker);
+  expect(
+    fireEvent.keyDown(document.body, { key: "Enter", metaKey: true }),
+  ).toBe(true);
+  expect(useApp.getState().explorerReveal).toBeNull();
+  expect(native.load).not.toHaveBeenCalled();
+  blocker.remove();
 });
 it("cancels outdated typing and closing searches and ignores their late results", async () => {
   const pending: ((value: unknown) => void)[] = [];

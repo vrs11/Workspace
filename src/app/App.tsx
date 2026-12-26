@@ -18,8 +18,9 @@ import {
   workspaceSnapshot,
   activeDocumentUi,
 } from "../shared/state/workspaceSelectors";
-import { installShortcutRouter, shortcutLabel } from "../shared/keymap";
+import { installShortcutRouter, shortcutLabel, mac } from "../shared/keymap";
 import { selectedFileQuery } from "../shared/selection";
+import { runFocusedEdit } from "../shared/focusedEdit";
 import type { WorkspaceCommandEvent } from "../shared/keymap";
 import { ModalContent } from "../shared/components/ModalContent";
 import {
@@ -145,7 +146,9 @@ export default function App() {
   const [startupIssue, setStartupIssue] = useState<string | null>(null);
   const [palette, setPalette] = useState<"commands" | "files" | null>(null);
   const [fileQuery, setFileQuery] = useState("");
+  const paletteReveal = useRef(false);
   const openQuickOpen = useCallback((query?: string) => {
+    paletteReveal.current = false;
     setFileQuery(query ?? selectedFileQuery());
     setPalette("files");
   }, []);
@@ -260,6 +263,7 @@ export default function App() {
       active: null,
       split: null,
       explorerExpanded: [],
+      explorerReveal: null,
       gitHistory: false,
     });
     const boot = await call({ type: "bootstrap" }, "bootstrap");
@@ -509,6 +513,12 @@ export default function App() {
           );
       }),
     );
+    void watch(
+      listen<string>("workspace-edit-command", ({ payload }) => {
+        if (!disposed && (payload === "copy" || payload === "selectAll"))
+          runFocusedEdit(payload);
+      }),
+    );
     return () => {
       disposed = true;
       stops.forEach((stop) => stop());
@@ -540,39 +550,45 @@ export default function App() {
               });
               if (!decision) return;
             }
-            if (s.project) {
+            const scope = s.project?.id;
+            const finish = async () => {
+              if (scope) {
+                if (decision === "Save all and close") await saveAll();
+                else if (decision === "Discard unsaved changes")
+                  for (const id of models.keys())
+                    await rpc({ type: "discard", scope, document: id });
+                decision = null;
+                await flushWorkspacePersistence(scope);
+                const { terminals } = await call(
+                  { type: "terminalList", scope },
+                  "terminals",
+                );
+                for (const terminal of terminals)
+                  await rpc({
+                    type: "terminalClose",
+                    scope,
+                    id: terminal.id,
+                  });
+              }
+              await rpc({ type: "finishClose" });
+              completed = true;
+            };
+            if (scope) {
               const { terminals } = await call(
-                { type: "terminalList", scope: s.project.id },
+                { type: "terminalList", scope },
                 "terminals",
               );
-              if (
-                terminals.length &&
-                !(await askWhenIdle({
+              if (terminals.length) {
+                await askWhenIdle({
                   title: "Close this window and its terminals",
                   description: `Stop ${terminals.length} shell(s) and their owned jobs? Commands are not restarted when you reopen.`,
                   choices: ["Terminate and close"],
-                }))
-              )
-                return;
-              if (decision === "Save all and close") await saveAll();
-              else if (decision === "Discard unsaved changes")
-                for (const id of models.keys())
-                  await rpc({
-                    type: "discard",
-                    scope: s.project.id,
-                    document: id,
-                  });
-              for (const t of terminals)
-                await rpc({
-                  type: "terminalClose",
-                  scope: s.project.id,
-                  id: t.id,
+                  submit: finish,
                 });
+                return;
+              }
             }
-            if (s.project) await flushWorkspacePersistence(s.project.id);
-            await waitForDialogIdle();
-            await rpc({ type: "finishClose" });
-            completed = true;
+            await finish();
           } finally {
             if (!completed) await rpc({ type: "cancelClose" }).catch(() => {});
             closePending.current = false;
@@ -604,7 +620,11 @@ export default function App() {
           notice(
             "File watching is degraded. Use Refresh; open files are also checked on focus.",
           );
-        window.dispatchEvent(new Event("workspace-reconcile"));
+        window.dispatchEvent(
+          new CustomEvent("workspace-reconcile", {
+            detail: event.repositories_changed,
+          }),
+        );
       }
     })
       .then((fn) => {
@@ -612,19 +632,32 @@ export default function App() {
         else unsubscribe = fn;
       })
       .catch((e) => notice(`Native stream failed: ${String(e)}`));
+    const checkDocuments = coalesceRefresh(reconcileDocuments);
     const refresh = () => {
-      void perform(reconcileDocuments);
-      window.dispatchEvent(new Event("workspace-refresh"));
+      window.dispatchEvent(
+        new CustomEvent("workspace-refresh", { detail: "disk-change" }),
+      );
+      void perform(checkDocuments);
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const reconcile = () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(refresh, 400);
+    let repositoriesChanged = false;
+    const reconcile = (event: Event) => {
+      if (event instanceof CustomEvent && event.detail === true)
+        repositoriesChanged = true;
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        refresh();
+        if (repositoriesChanged) {
+          repositoriesChanged = false;
+          window.dispatchEvent(new Event("git-repositories-refresh"));
+        }
+      }, 50);
     };
     window.addEventListener("focus", refresh);
     window.addEventListener("workspace-reconcile", reconcile);
     const poll = setInterval(() => {
-      if (document.hasFocus()) void perform(reconcileDocuments);
+      if (document.hasFocus()) void perform(checkDocuments);
     }, 15000);
     return () => {
       disposed = true;
@@ -677,6 +710,15 @@ export default function App() {
       // restoring tabs/views must not act like an explicit navigation request.
       if (restoring.current || next.project?.id !== previous.project?.id)
         return;
+      if (
+        next.explorerReveal &&
+        next.explorerReveal !== previous.explorerReveal &&
+        next.explorerReveal.scope === next.project?.id
+      ) {
+        paletteReveal.current = true;
+        setExplorerSearch(false);
+        showPanel("explorer");
+      }
       if (next.toolRequest !== previous.toolRequest) {
         if (next.bottom === "search") {
           setExplorerSearch(true);
@@ -1550,13 +1592,30 @@ export default function App() {
       >
         <Dialog.Portal>
           <Dialog.Overlay className="dialog-overlay" />
-          <ModalContent className="dialog-content palette">
+          <ModalContent
+            className="dialog-content palette"
+            onCloseAutoFocus={(event) => {
+              if (!paletteReveal.current) return;
+              paletteReveal.current = false;
+              event.preventDefault();
+              if (
+                !document.querySelector(
+                  '.dialog-content[role="dialog"], [role="menu"]',
+                )
+              )
+                document
+                  .querySelector<HTMLElement>(
+                    '.explorer [aria-label="Project tree"]',
+                  )
+                  ?.focus();
+            }}
+          >
             <Dialog.Title>
               {palette === "files" ? "Quick open" : "Command palette"}
             </Dialog.Title>
             <Dialog.Description>
               {palette === "files"
-                ? "Type a file name. Use ↑/↓ to choose, Enter to open, Escape to close."
+                ? `Type a file name. Use ↑/↓ to choose, Enter to open, ${mac() ? "⌘Enter" : "Ctrl+Enter"} to show in Explorer, Escape to close.`
                 : "Keyboard shortcuts use Command on macOS and Control on other systems."}
             </Dialog.Description>
             {palette === "files" ? (

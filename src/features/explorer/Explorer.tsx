@@ -18,6 +18,7 @@ import type { Entry } from "../../generated/protocol";
 import type { FileConflictPolicy } from "../../generated/protocol";
 import { call, rpc } from "../../shared/ipc/client";
 import { useApp, perform, notice, reportError } from "../../shared/state/store";
+import { coalesceRefresh } from "../../shared/state/refresh";
 import {
   prepareRenamedBranch,
   applyRenamedBranch,
@@ -46,6 +47,8 @@ import {
   decorationLabel,
 } from "./gitDecorations";
 import { loadDocument, settleModelLoads } from "../editor/models";
+import { selectGitRepository } from "../git/selectRepository";
+const entryKey = (row: { entry: Entry }) => row.entry.id;
 function isOpenFile(entry: string) {
   const state = useApp.getState();
   return (
@@ -90,6 +93,7 @@ async function chooseMoveConflict(
 function Explorer({ active = true }: { active?: boolean }) {
   const visible = useDockVisible();
   const project = useApp((s) => s.project);
+  const revealRequest = useApp((s) => s.explorerReveal);
   const filePaste = useFilePasteAvailability(
     !!project?.trusted && active && visible,
     project?.id,
@@ -116,17 +120,18 @@ function Explorer({ active = true }: { active?: boolean }) {
   }, [project?.id]);
   const expandedIds = useApp((s) => s.explorerExpanded);
   const expanded = useMemo(() => new Set(expandedIds), [expandedIds]);
-  const setExpanded = (
-    update: Set<string> | ((old: Set<string>) => Set<string>),
-  ) =>
-    useApp.setState((s) => {
-      const next =
-        typeof update === "function"
-          ? update(new Set(s.explorerExpanded))
-          : update;
-      expandedRef.current = next;
-      return { explorerExpanded: [...next] };
-    });
+  const setExpanded = useCallback(
+    (update: Set<string> | ((old: Set<string>) => Set<string>)) =>
+      useApp.setState((s) => {
+        const next =
+          typeof update === "function"
+            ? update(new Set(s.explorerExpanded))
+            : update;
+        expandedRef.current = next;
+        return { explorerExpanded: [...next] };
+      }),
+    [],
+  );
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
   const [selected, setPrimary] = useState<Entry | null>(null);
@@ -137,7 +142,7 @@ function Explorer({ active = true }: { active?: boolean }) {
   const userSelection = useRef(0);
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
-  const setSelected = (entry: Entry | null) => {
+  const setSelected = useCallback((entry: Entry | null) => {
     setPrimary(entry);
     const next = {
       ids: new Set(entry ? [entry.id] : []),
@@ -145,9 +150,13 @@ function Explorer({ active = true }: { active?: boolean }) {
     };
     selectionRef.current = next;
     setSelection(next);
-  };
+  }, []);
   const pending = useRef(false);
   const loadEpoch = useRef(0);
+  const listingOrder = useRef(0);
+  const appliedListings = useRef(
+    new Map<string, { order: number; entries: Entry[] }>(),
+  );
   const renameOwner = useRef<symbol | null>(null);
   const renamingTree = useRef(false);
   const expansionEpoch = useRef(0);
@@ -170,7 +179,7 @@ function Explorer({ active = true }: { active?: boolean }) {
     [],
   );
   const load = useCallback(
-    async (parent: string | null) => {
+    async (parent: string | null, skipMissing = false) => {
       if (
         !project ||
         renamingTree.current ||
@@ -178,18 +187,50 @@ function Explorer({ active = true }: { active?: boolean }) {
       )
         return false;
       const epoch = loadEpoch.current;
+      const key = parent ?? "root";
+      const order = ++listingOrder.current;
       const current = () =>
         epoch === loadEpoch.current &&
         useApp.getState().project?.id === project.id;
+      const newerEntries = () => {
+        const applied = appliedListings.current.get(key);
+        return applied && applied.order > order ? applied.entries : undefined;
+      };
       let r;
       try {
         r = await call({ type: "list", scope: project.id, parent }, "entries");
       } catch (error) {
         if (!current()) return false;
-        throw error;
+        const newer = newerEntries();
+        if (newer) return newer;
+        if (
+          !skipMissing ||
+          !parent ||
+          typeof error !== "object" ||
+          !error ||
+          !("code" in error) ||
+          error.code !== "notFound"
+        )
+          throw error;
+        r = { entries: [], truncated: false };
       }
       if (!current()) return false;
-      setChildren((c) => ({ ...c, [parent ?? "root"]: r.entries }));
+      // Native and user-triggered refreshes can finish in a different order.
+      const newer = newerEntries();
+      if (newer) return newer;
+      appliedListings.current.set(key, { order, entries: r.entries });
+      setChildren((c) => {
+        const previous = c[key];
+        if (
+          previous?.length === r.entries.length &&
+          previous.every((entry, index) => {
+            const next = r.entries[index];
+            return entry.id === next.id && entry.kind === next.kind;
+          })
+        )
+          return c;
+        return { ...c, [key]: r.entries };
+      });
       if (r.truncated)
         useApp.getState().set({
           notice:
@@ -199,52 +240,53 @@ function Explorer({ active = true }: { active?: boolean }) {
     },
     [project?.id],
   );
+  const refreshTree = useCallback(async () => {
+    const epoch = loadEpoch.current;
+    const root = await load(null);
+    if (!root) return;
+    const queue: string[] = [];
+    const enqueueExpanded = (entries: Entry[]) => {
+      for (const { id, kind } of entries)
+        if (kind === "directory" && expandedRef.current.has(id)) queue.push(id);
+    };
+    enqueueExpanded(root);
+    let firstError: unknown;
+    for (let index = 0; index < queue.length; index++) {
+      if (loadEpoch.current !== epoch || renamingTree.current) return;
+      const id = queue[index];
+      if (!expandedRef.current.has(id)) continue;
+      try {
+        const entries = await load(id, true);
+        if (!entries) return;
+        enqueueExpanded(entries);
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError && loadEpoch.current === epoch) throw firstError;
+  }, [load]);
   useEffect(() => {
-    const epoch = ++loadEpoch.current;
+    loadEpoch.current++;
     expansionEpoch.current++;
     setExpanding(false);
     renameOwner.current = null;
     renamingTree.current = false;
     pending.current = false;
+    appliedListings.current.clear();
     setChildren({});
     cancelArm.current?.();
     setSelected(null);
-    void perform(async () => {
-      if (!(await load(null))) return;
-      for (const id of expandedRef.current) {
-        if (loadEpoch.current !== epoch) return;
-        try {
-          await load(id);
-        } catch (error) {
-          if (
-            typeof error === "object" &&
-            error !== null &&
-            "code" in error &&
-            error.code === "notFound"
-          )
-            useApp.setState((s) => ({
-              explorerExpanded: s.explorerExpanded.filter(
-                (entry) => entry !== id,
-              ),
-            }));
-          else throw error;
-        }
-      }
-    });
+    void perform(refreshTree);
+    const refreshAfterDiskChange = coalesceRefresh(refreshTree);
     const refresh = (event: Event) =>
       void perform(async () => {
+        const reason = event instanceof CustomEvent ? event.detail : null;
         try {
-          const epoch = loadEpoch.current;
-          if (!(await load(null))) return;
-          for (const id of expandedRef.current) {
-            if (loadEpoch.current !== epoch || renamingTree.current) return;
-            if (!(await load(id))) return;
-          }
+          await (reason === "disk-change"
+            ? refreshAfterDiskChange()
+            : refreshTree());
         } catch (error) {
-          if (
-            event instanceof CustomEvent &&
-            event.detail === "rename-complete"
-          )
+          if (reason === "rename-complete")
             reportError(error, {
               prefix:
                 "Renamed successfully, but Explorer could not fully refresh. ",
@@ -259,7 +301,11 @@ function Explorer({ active = true }: { active?: boolean }) {
       renameOwner.current = null;
       window.removeEventListener("workspace-refresh", refresh);
     };
-  }, [load]);
+  }, [refreshTree]);
+  async function refreshFiles() {
+    await refreshTree();
+    window.dispatchEvent(new Event("explorer-git-refresh"));
+  }
   const { rows, parents, paths } = useMemo(() => {
     const rows: { entry: Entry; depth: number }[] = [];
     const parents = new Map<string, string>(),
@@ -331,79 +377,112 @@ function Explorer({ active = true }: { active?: boolean }) {
     document
       .querySelector<HTMLElement>('.explorer [aria-label="Project tree"]')
       ?.focus();
-  const cancelReveal = () => {
+  const cancelReveal = useCallback(() => {
     revealEpoch.current++;
     revealing.current = false;
     setRevealBusy(false);
     setRevealId(null);
     revealScroll.current = true;
-  };
+  }, []);
+  const revealFile = useCallback(
+    async (
+      entry: string,
+      ownsRequest: () => boolean = () => activeFileEntry() === entry,
+    ) => {
+      if (!project || revealing.current) return;
+      const scope = project.id,
+        ticket = ++revealEpoch.current;
+      const current = () =>
+        ticket === revealEpoch.current &&
+        useApp.getState().project?.id === scope &&
+        ownsRequest();
+      revealing.current = true;
+      setRevealBusy(true);
+      try {
+        const response = await call(
+          { type: "revealEntry", scope, entry },
+          "entries",
+        );
+        if (!current()) return;
+        const chain = response.entries;
+        const target = chain.at(-1);
+        if (!target)
+          throw new Error("This file could not be located in the project.");
+        const loaded: Record<string, Entry[]> = {};
+        for (let index = 0; index < chain.length; index++) {
+          const parent = index ? chain[index - 1].id : null,
+            key = parent ?? "root";
+          const next = chain[index];
+          let entries = childrenRef.current[key];
+          if (!entries?.some((item) => item.id === next.id)) {
+            const listed = await call(
+              { type: "list", scope, parent },
+              "entries",
+            );
+            if (!current()) return;
+            entries = listed.entries;
+            if (!entries.some((item) => item.id === next.id)) {
+              if (!listed.truncated)
+                throw new Error(
+                  "The file moved or was removed. Refresh Explorer and try again.",
+                );
+              entries = [...entries, next].sort(
+                (a, b) =>
+                  Number(b.kind === "directory") -
+                    Number(a.kind === "directory") ||
+                  (a.name.toLowerCase() < b.name.toLowerCase()
+                    ? -1
+                    : a.name.toLowerCase() > b.name.toLowerCase()
+                      ? 1
+                      : 0),
+              );
+            }
+          }
+          loaded[key] = entries;
+        }
+        if (!current()) return;
+        setChildren((old) => ({ ...old, ...loaded }));
+        setExpanded(
+          (old) =>
+            new Set([...old, ...chain.slice(0, -1).map((item) => item.id)]),
+        );
+        setSelected(target);
+        revealScroll.current = true;
+        setRevealId(target.id);
+      } finally {
+        if (ticket === revealEpoch.current) {
+          revealing.current = false;
+          setRevealBusy(false);
+        }
+      }
+    },
+    [project?.id, setExpanded, setSelected],
+  );
   async function revealActive() {
     const entry = activeFileEntry();
-    if (!project || !entry || revealing.current) return;
-    const scope = project.id,
-      ticket = ++revealEpoch.current;
-    const current = () =>
-      ticket === revealEpoch.current &&
-      useApp.getState().project?.id === scope &&
-      activeFileEntry() === entry;
-    revealing.current = true;
-    setRevealBusy(true);
-    try {
-      const response = await call(
-        { type: "revealEntry", scope, entry },
-        "entries",
-      );
-      if (!current()) return;
-      const chain = response.entries;
-      const target = chain.at(-1);
-      if (!target)
-        throw new Error("This file could not be located in the project.");
-      const loaded: Record<string, Entry[]> = {};
-      for (let index = 0; index < chain.length; index++) {
-        const parent = index ? chain[index - 1].id : null,
-          key = parent ?? "root";
-        const next = chain[index];
-        let entries = childrenRef.current[key];
-        if (!entries?.some((item) => item.id === next.id)) {
-          const listed = await call({ type: "list", scope, parent }, "entries");
-          if (!current()) return;
-          entries = listed.entries;
-          if (!entries.some((item) => item.id === next.id)) {
-            if (!listed.truncated)
-              throw new Error(
-                "The file moved or was removed. Refresh Explorer and try again.",
-              );
-            entries = [...entries, next].sort(
-              (a, b) =>
-                Number(b.kind === "directory") -
-                  Number(a.kind === "directory") ||
-                (a.name.toLowerCase() < b.name.toLowerCase()
-                  ? -1
-                  : a.name.toLowerCase() > b.name.toLowerCase()
-                    ? 1
-                    : 0),
-            );
-          }
-        }
-        loaded[key] = entries;
-      }
-      if (!current()) return;
-      setChildren((old) => ({ ...old, ...loaded }));
-      setExpanded(
-        (old) =>
-          new Set([...old, ...chain.slice(0, -1).map((item) => item.id)]),
-      );
-      setSelected(target);
-      revealScroll.current = true;
-      setRevealId(target.id);
-    } finally {
-      if (ticket === revealEpoch.current) {
-        revealing.current = false;
-        setRevealBusy(false);
-      }
-    }
+    if (entry) await revealFile(entry);
   }
+  useEffect(() => {
+    if (
+      !revealRequest ||
+      revealRequest.scope !== project?.id ||
+      !active ||
+      !visible
+    )
+      return;
+    cancelReveal();
+    void perform(async () => {
+      try {
+        await revealFile(
+          revealRequest.entry,
+          () => useApp.getState().explorerReveal === revealRequest,
+        );
+      } finally {
+        if (useApp.getState().explorerReveal === revealRequest)
+          useApp.getState().set({ explorerReveal: null });
+      }
+    });
+  }, [revealRequest, project?.id, active, visible, cancelReveal, revealFile]);
   async function create(directory: boolean) {
     if (!project || pending.current) return;
     const scope = project.id;
@@ -1029,11 +1108,7 @@ function Explorer({ active = true }: { active?: boolean }) {
   });
   async function selectRepository() {
     if (!project || !selected) return;
-    await rpc({
-      type: "gitStatus",
-      scope: project.id,
-      repository: selected.id,
-    });
+    await selectGitRepository(project.id, selected.id);
     window.dispatchEvent(new Event("workspace-refresh"));
     useApp.getState().set({ bottom: "changes" });
   }
@@ -1234,10 +1309,7 @@ function Explorer({ active = true }: { active?: boolean }) {
           if (selected) void perform(removeSelected);
           break;
         case "explorer.refresh":
-          void perform(async () => {
-            await load(null);
-            window.dispatchEvent(new Event("explorer-git-refresh"));
-          });
+          void perform(refreshFiles);
           break;
       }
     };
@@ -1373,12 +1445,7 @@ function Explorer({ active = true }: { active?: boolean }) {
           className="explorer-refresh"
           aria-label="Refresh files"
           title="Refresh files"
-          onClick={() =>
-            void perform(async () => {
-              await load(null);
-              window.dispatchEvent(new Event("explorer-git-refresh"));
-            })
-          }
+          onClick={() => void perform(refreshFiles)}
         >
           <RefreshCw size={14} />
         </button>
@@ -1426,6 +1493,7 @@ function Explorer({ active = true }: { active?: boolean }) {
           if (!selected) setPrimary(rowEntries[0] ?? null);
         }}
         items={rows}
+        itemKey={entryKey}
         onVisibleItemsChange={showEntries}
         revealIndex={
           revealId

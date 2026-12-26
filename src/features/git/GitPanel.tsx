@@ -17,7 +17,7 @@ import {
 import { memo } from "react";
 import { useCallback, useEffect, useState, useRef, useMemo } from "react";
 import type {
-  GitStatus,
+  GitRepository,
   Change,
   NamedItem,
   Entry,
@@ -29,6 +29,10 @@ import { VirtualList } from "../../shared/components/VirtualList";
 import { loadDocument } from "../editor/models";
 import { saveBeforeAction } from "../editor/autosave";
 import { coalesceRefresh } from "../../shared/state/refresh";
+import {
+  selectGitRepository,
+  type RepositorySelection,
+} from "./selectRepository";
 export async function openDiff(entry: string, staged: boolean) {
   const project = useApp.getState().project;
   if (!project) return;
@@ -63,9 +67,20 @@ function GitPanel({
   active?: boolean;
 }) {
   const project = useApp((s) => s.project);
-  const [status, setStatus] = useState<GitStatus | null>(null);
+  const git = useApp((s) => s.settings?.git);
+  const [snapshot, setSnapshot] = useState<RepositorySelection | null>(null);
+  const status =
+    snapshot?.scope === project?.id ? (snapshot?.status ?? null) : null;
+  const statusRequest = useRef(0);
+  const listRequest = useRef(0);
+  const currentRoot = useRef(status?.root);
+  currentRoot.current = status?.root;
   const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
+  const [messages, setMessages] = useState<Record<string, string>>({});
+  const message = status ? (messages[status.root] ?? "") : "";
+  const setMessage = (text: string) => {
+    if (status) setMessages((old) => ({ ...old, [status.root]: text }));
+  };
   const [items, setItems] = useState<NamedItem[]>([]);
   const [listKind, setListKind] = useState("history");
   const [offset, setOffset] = useState(0);
@@ -74,45 +89,138 @@ function GitPanel({
   const [revision, setRevision] = useState<string | null>(null);
   const [revisionRefs, setRevisionRefs] = useState("");
   const [revisionFiles, setRevisionFiles] = useState<Entry[]>([]);
+  const [discovered, setDiscovered] = useState<{
+    scope: string;
+    repositories: GitRepository[];
+    truncated: boolean;
+  }>();
+  const discovery = useRef(discovered);
+  const scope = project?.id;
+  const trusted = project?.trusted;
+  const discover = useMemo(
+    () =>
+      coalesceRefresh(async () => {
+        if (!scope || !trusted || !git) return;
+        try {
+          const result = await call(
+            { type: "gitRepositories", scope },
+            "gitRepositories",
+          );
+          if (useApp.getState().project?.id !== scope) return;
+          const next = {
+            scope,
+            repositories: result.repositories,
+            truncated: result.truncated,
+          };
+          discovery.current = next;
+          setDiscovered(next);
+        } catch {
+          // The current repository and manual folder selection remain available.
+        }
+      }),
+    [scope, trusted, git],
+  );
+  const repositories =
+    discovered?.scope === scope ? (discovered?.repositories ?? []) : [];
+  useEffect(() => {
+    const selected = (event: Event) => {
+      const { detail } = event as CustomEvent<RepositorySelection>;
+      if (detail.scope !== scope) return;
+      statusRequest.current++;
+      setSnapshot(detail);
+      setError("");
+    };
+    window.addEventListener("git-repository-selected", selected);
+    return () =>
+      window.removeEventListener("git-repository-selected", selected);
+  }, [scope]);
+  const readStatus = useCallback(async () => {
+    if (!scope) return;
+    const ticket = ++statusRequest.current;
+    const r = await call(
+      { type: "gitStatus", scope, repository: null },
+      "gitStatus",
+    );
+    if (
+      useApp.getState().project?.id !== scope ||
+      statusRequest.current !== ticket
+    )
+      return;
+    setSnapshot({ scope, status: r.status });
+    setError("");
+  }, [scope]);
   const refresh = useMemo(
     () =>
       coalesceRefresh(async () => {
-        if (!project?.trusted) {
+        if (!scope || !trusted) {
           setError(
             "Trust the project to run Git. File browsing remains available.",
           );
           return;
         }
+        const request = statusRequest.current + 1;
         try {
-          const r = await call(
-            { type: "gitStatus", scope: project.id, repository: null },
-            "gitStatus",
-          );
-          if (useApp.getState().project?.id !== project.id) return;
-          setStatus(r.status);
-          setError("");
+          try {
+            await readStatus();
+          } catch (error) {
+            if (
+              typeof error !== "object" ||
+              !error ||
+              !("code" in error) ||
+              !["notRepository", "scope", "notFound"].includes(
+                String(error.code),
+              )
+            )
+              throw error;
+            if (discovery.current?.scope !== scope) await discover();
+            if (request !== statusRequest.current) return;
+            const first =
+              discovery.current?.scope === scope
+                ? discovery.current.repositories[0]
+                : undefined;
+            if (!first || useApp.getState().project?.id !== scope) throw error;
+            await selectGitRepository(scope, first.entry);
+          }
         } catch (e) {
-          if (useApp.getState().project?.id !== project.id) return;
-          setStatus(null);
+          if (
+            useApp.getState().project?.id !== scope ||
+            statusRequest.current !== request
+          )
+            return;
+          setSnapshot(null);
           setError(errorText(e));
         }
       }),
-    [project],
+    [scope, trusted, discover, readStatus],
   );
   useEffect(() => {
     if (!active) return;
+    void discover();
     void refresh();
     const run = () => void refresh();
+    const scan = () => void discover().then(refresh);
     window.addEventListener("workspace-refresh", run);
-    return () => window.removeEventListener("workspace-refresh", run);
-  }, [refresh, active]);
+    window.addEventListener("git-repositories-refresh", scan);
+    return () => {
+      window.removeEventListener("workspace-refresh", run);
+      window.removeEventListener("git-repositories-refresh", scan);
+    };
+  }, [discover, refresh, active]);
   const list = useCallback(
     async (kind: string, page = 0) => {
-      if (!project?.trusted) return;
+      const root = currentRoot.current;
+      if (!project?.trusted || !root) return;
+      const ticket = ++listRequest.current;
       const r = await call(
         { type: "gitList", scope: project.id, kind, offset: page },
         "items",
       );
+      if (
+        currentRoot.current !== root ||
+        listRequest.current !== ticket ||
+        useApp.getState().project?.id !== project.id
+      )
+        return;
       setItems((old) => (page === 0 ? r.items : [...old, ...r.items]));
       setOffset(page);
       setMore(r.more);
@@ -120,17 +228,27 @@ function GitPanel({
     [project],
   );
   useEffect(() => {
-    if (history) void perform(() => list(listKind));
-  }, [history, list, listKind]);
+    if (history && active && status?.root) void perform(() => list(listKind));
+  }, [history, active, status?.root, list, listKind]);
+  useEffect(() => {
+    setListKind("history");
+    setItems([]);
+    setRevision(null);
+    setRevisionRefs("");
+    setRevisionFiles([]);
+    setOffset(0);
+    setMore(false);
+    setOutput("");
+  }, [status?.root]);
   const [disabled, setDisabled] = useState(false);
   const pending = useRef(false);
-  async function gitPerform(work: () => Promise<unknown>) {
+  async function gitPerform(work: () => Promise<unknown>, saveFirst = true) {
     if (pending.current) return;
     pending.current = true;
     setDisabled(true);
     try {
       await perform(async () => {
-        await saveBeforeAction();
+        if (saveFirst) await saveBeforeAction();
         await work();
       });
     } finally {
@@ -138,6 +256,13 @@ function GitPanel({
       setDisabled(false);
     }
   }
+  const selectedRepository = repositories.find(
+    (repo) => repo.root === status?.root,
+  );
+  const refreshRepositories = async () => {
+    await discover();
+    await refresh();
+  };
   async function stage(c: Change, unstage: boolean) {
     if (!project) return;
     await rpc({ type: "gitStage", scope: project.id, entry: c.entry, unstage });
@@ -324,14 +449,15 @@ function GitPanel({
       const id = (event as CustomEvent<string>).detail;
       if (!id.startsWith("git.")) return;
       event.preventDefault();
+      if (id === "git.refresh" && !disabled && trusted) {
+        void refreshRepositories();
+        return;
+      }
       if (!project?.trusted || disabled || !status) {
         notice("Trust the workspace and wait for an available Git repository.");
         return;
       }
       switch (id) {
-        case "git.refresh":
-          void refresh();
-          break;
         case "git.fetch":
           void gitPerform(() => network("fetch"));
           break;
@@ -370,6 +496,41 @@ function GitPanel({
   });
   return (
     <section className="git-panel">
+      {(repositories.length > 1 || repositories[0]?.path) && (
+        <div className="git-repository-picker">
+          <label
+            htmlFor={
+              history ? "git-history-repository" : "git-changes-repository"
+            }
+          >
+            Repository
+          </label>
+          <select
+            id={history ? "git-history-repository" : "git-changes-repository"}
+            value={selectedRepository?.entry ?? ""}
+            disabled={disabled}
+            onChange={(event) => {
+              const entry = event.currentTarget.value;
+              if (entry && scope)
+                void gitPerform(() => selectGitRepository(scope, entry), false);
+            }}
+          >
+            {!selectedRepository && (
+              <option value="" disabled>
+                {status?.root ?? "Select repository"}
+              </option>
+            )}
+            {repositories.map((repo) => (
+              <option key={repo.entry} value={repo.entry}>
+                {repo.path || project?.name}
+              </option>
+            ))}
+          </select>
+          {discovered?.scope === scope && discovered?.truncated && (
+            <Info size={13} aria-label="Repository scan limit reached" />
+          )}
+        </div>
+      )}
       <div
         className="git-toolbar"
         role="toolbar"
@@ -394,7 +555,7 @@ function GitPanel({
           aria-label="Refresh Git"
           title="Refresh Git"
           disabled={disabled}
-          onClick={() => void gitPerform(refresh)}
+          onClick={() => void gitPerform(refreshRepositories, false)}
         >
           <RefreshCw size={14} />
         </button>
@@ -673,7 +834,9 @@ function GitPanel({
             render={(item) => (
               <div
                 className="git-history-row"
-                data-search-query={listKind === "branches" ? item.id : item.label}
+                data-search-query={
+                  listKind === "branches" ? item.id : item.label
+                }
                 title={[item.label, item.detail.trim(), item.id]
                   .filter(Boolean)
                   .join("\n")}

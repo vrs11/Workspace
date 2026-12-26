@@ -2,6 +2,7 @@ import { useApp, notice } from "./state/store";
 import { doubleShiftGesture } from "./doubleShift";
 import { selectedFileQuery } from "./selection";
 import { activeAppModal } from "./components/appModal";
+import { runFocusedEdit } from "./focusedEdit";
 export type WorkspaceCommandEvent = CustomEvent<string> & {
   selectionQuery?: string;
 };
@@ -167,6 +168,7 @@ export function applicationShortcuts(): Shortcut[] {
       mac() ? "Meta+V" : "Ctrl+Shift+V",
     ]),
     definition("terminal.selectAll", "Select all terminal output", "Terminal", [
+      ...(mac() ? ["Meta+A"] : []),
       `${m}+Shift+A`,
     ]),
     definition("explorer.newFile", "New file", "Explorer", [
@@ -519,6 +521,14 @@ export function installShortcutRouter() {
     )
       return;
     if (
+      scope === "Terminal" &&
+      target?.closest(".terminal-find input") &&
+      ["Meta+A", "Meta+C", "Meta+V", "Ctrl+A", "Ctrl+C", "Ctrl+V"].includes(
+        stroke,
+      )
+    )
+      return;
+    if (
       scope === "Media" &&
       target?.closest("input, textarea, select, button") &&
       !event.ctrlKey &&
@@ -546,14 +556,26 @@ export function installShortcutRouter() {
       event.stopImmediatePropagation();
       if (item) {
         reset();
-        dispatchCommand(item.id);
+        if (
+          target?.closest(".xterm-helper-textarea") &&
+          (item.id === "terminal.copy" || item.id === "terminal.selectAll")
+        )
+          runFocusedEdit(item.id === "terminal.copy" ? "copy" : "selectAll");
+        else dispatchCommand(item.id);
       } else {
         chord = sequence;
         pendingScope = scope;
         clearTimeout(timeout);
         timeout = setTimeout(reset, 1500);
       }
-    } else reset();
+    } else {
+      reset();
+      if (mac() && (stroke === "Meta+A" || stroke === "Meta+C")) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        runFocusedEdit(stroke === "Meta+A" ? "selectAll" : "copy");
+      }
+    }
   };
   window.addEventListener("keydown", tap, true);
   window.addEventListener("keyup", tap, true);

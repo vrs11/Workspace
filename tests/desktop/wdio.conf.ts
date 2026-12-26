@@ -81,8 +81,13 @@ if (!process.env.AW_DESKTOP_PROJECT) {
     }))
       writeFileSync(join(project, file), text);
   }
-  if (process.env.AW_DESKTOP_EDITOR_ONLY === "1")
+  if (process.env.AW_DESKTOP_EDITOR_ONLY === "1") {
     writeFileSync(join(project, "multi.txt"), "item1 item2 item3\n");
+    writeFileSync(
+      join(project, "multi-options.txt"),
+      "item ITEM itemized\nitem item\n",
+    );
+  }
   if (process.env.AW_DESKTOP_VIEWS_ONLY === "1") {
     writeFileSync(
       join(project, "README.md"),

@@ -1,5 +1,7 @@
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
+import { registerFocusedEdit } from "../focusedEdit";
 import {
+  useCallback,
   useRef,
   useState,
   useId,
@@ -28,6 +30,7 @@ export function VirtualList<T>({
   onRevealComplete,
   multiple = false,
   onSelectAll,
+  itemKey,
 }: {
   items: T[];
   render: (item: T, index: number) => ReactNode;
@@ -46,6 +49,7 @@ export function VirtualList<T>({
   revealIndex?: number;
   revealScroll?: boolean;
   onRevealComplete?: () => void;
+  itemKey?: (item: T) => string;
   tree?: {
     level: (item: T) => number;
     expanded: (item: T) => boolean | undefined;
@@ -56,9 +60,38 @@ export function VirtualList<T>({
   };
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [internalFocus, setInternalFocus] = useState(0);
-  const focus = activeIndex ?? internalFocus;
-  const setFocus = onActiveIndexChange ?? setInternalFocus;
+  useEffect(() => {
+    if (!onSelectAll) return;
+    return registerFocusedEdit((action, focus) => {
+      if (!ref.current || focus !== ref.current) return false;
+      if (action === "selectAll") onSelectAll();
+      else
+        focus.dispatchEvent(
+          new ClipboardEvent("copy", { bubbles: true, cancelable: true }),
+        );
+      return true;
+    });
+  }, [onSelectAll]);
+  const [internalFocus, setInternalFocus] = useState<{
+    index: number;
+    key?: string;
+  }>({ index: 0 });
+  const keyedIndex = useMemo(
+    () =>
+      itemKey && internalFocus.key !== undefined
+        ? items.findIndex((item) => itemKey(item) === internalFocus.key)
+        : -1,
+    [items, itemKey, internalFocus.key],
+  );
+  const focus =
+    activeIndex ?? (keyedIndex >= 0 ? keyedIndex : internalFocus.index);
+  const setFocus = useCallback(
+    (index: number) => {
+      if (onActiveIndexChange) onActiveIndexChange(index);
+      else setInternalFocus({ index, key: itemKey?.(items[index]) });
+    },
+    [items, itemKey, onActiveIndexChange],
+  );
   const generatedId = useId();
   const baseId = id ?? generatedId;
   const focusIndex = Math.min(focus, Math.max(0, items.length - 1));
@@ -67,6 +100,12 @@ export function VirtualList<T>({
     getScrollElement: () => ref.current,
     estimateSize: () => 30,
     overscan: 8,
+    // Dock tabs stay mounted while hidden. Preserve their last rendered range
+    // so showing a tab has rows before the next ResizeObserver notification.
+    observeElementRect: (instance, notify) =>
+      observeElementRect(instance, (rect) => {
+        if (rect.height > 0 && rect.width > 0) notify(rect);
+      }),
   });
   const virtualItems = virtual.getVirtualItems();
   const offset = virtual.scrollOffset ?? 0;
@@ -198,24 +237,22 @@ export function VirtualList<T>({
         }
       }}
     >
-      <div style={{ height: virtual.getTotalSize(), position: "relative" }}>
-        {virtual.getVirtualItems().map((row) => (
+      <div
+        style={{
+          height: virtual.getTotalSize(),
+          paddingTop: virtualItems[0]?.start,
+        }}
+      >
+        {virtualItems.map((row) => (
           <div
             role={tree ? "treeitem" : "option"}
             aria-level={tree?.level(items[row.index])}
             aria-expanded={tree?.expanded(items[row.index])}
             aria-selected={selected?.(items[row.index]) ?? false}
             id={`${baseId}-${row.index}`}
-            key={row.key}
+            key={itemKey?.(items[row.index]) ?? row.key}
             className={`list-row ${row.index === focusIndex ? "focused-row" : ""}`}
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              width: "100%",
-              height: row.size,
-              transform: `translateY(${row.start}px)`,
-            }}
+            style={{ height: row.size }}
             onContextMenu={
               onContextMenu
                 ? (event) => {
@@ -231,7 +268,7 @@ export function VirtualList<T>({
             }
             onClick={(event) => {
               setFocus(row.index);
-              ref.current?.focus();
+              ref.current?.focus({ preventScroll: true });
               onSelect(items[row.index], event);
             }}
             onDoubleClick={

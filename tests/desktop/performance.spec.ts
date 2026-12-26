@@ -21,6 +21,62 @@ type Probe = {
 };
 const openOnly = process.env.AW_PERF_OPEN_ONLY === "1";
 const typingOnly = process.env.AW_PERF_TYPING_ONLY === "1";
+const compareIdleTyping =
+  openOnly && process.env.AW_PERF_COMPARE_IDLE_TYPING === "1";
+
+async function measureIdleTyping() {
+  await browser.execute((path) => {
+    const state = window as unknown as { __idleTyping: Probe };
+    state.__idleTyping = { running: true, input: [] };
+    const measure = async () => {
+      const { monaco } = await import(path);
+      const editor = monaco.editor
+        .getEditors()
+        .find((candidate: { getDomNode(): HTMLElement | null }) =>
+          candidate.getDomNode()?.closest(".main-editor"),
+        );
+      const model = editor?.getModel();
+      if (!model) throw new Error("Primary benchmark editor missing");
+      const original = model.getValue();
+      const frames = () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+      const requireForeground = () => {
+        if (document.visibilityState !== "visible" || !document.hasFocus())
+          throw new Error("Foreground eligibility lost during idle typing");
+      };
+      editor.setPosition({ lineNumber: 1, column: 1 });
+      editor.focus();
+      await frames();
+      for (let run = 0; run < 65; run++) {
+        requireForeground();
+        const started = performance.now();
+        if (!document.execCommand("insertText", false, "a"))
+          throw new Error("Browser text insertion unavailable");
+        await frames();
+        requireForeground();
+        if (run >= 5)
+          state.__idleTyping.input!.push(performance.now() - started);
+      }
+      if (model.getValue() !== "a".repeat(65) + original)
+        throw new Error("Typing did not produce the expected editor contents");
+    };
+    void measure()
+      .catch((error) => (state.__idleTyping.failure = String(error)))
+      .finally(() => (state.__idleTyping.running = false));
+  }, editorModulePath());
+  await browser.waitUntil(() =>
+    browser.execute(
+      () =>
+        !(window as unknown as { __idleTyping: Probe }).__idleTyping.running,
+    ),
+  );
+  return browser.execute(
+    () => (window as unknown as { __idleTyping: Probe }).__idleTyping,
+  );
+}
+
 describe("optimized native UI performance", () => {
   it(
     openOnly
@@ -196,6 +252,8 @@ describe("optimized native UI performance", () => {
           nativeVisible: document.documentElement.dataset.perfNativeVisible,
           nativeFocused: document.documentElement.dataset.perfNativeFocused,
           devicePixelRatio,
+          viewportWidth: innerWidth,
+          viewportHeight: innerHeight,
           userAgent: navigator.userAgent,
         }));
         if (
@@ -383,6 +441,33 @@ describe("optimized native UI performance", () => {
             report.summary = { cachedOpenP95Ms: p95 };
             report.scope =
               "Cached file opening only; other performance budgets were not measured.";
+            if (compareIdleTyping) {
+              await browser.execute(() => {
+                const file = document.querySelector(
+                  '.tree-label[title="hello.ts"]',
+                );
+                if (!file) throw new Error("Fixture file missing");
+                file
+                  .closest('[role="treeitem"]')!
+                  .dispatchEvent(
+                    new MouseEvent("dblclick", { bubbles: true, detail: 2 }),
+                  );
+              });
+              await $(".main-editor .view-lines").waitForDisplayed();
+              const idle = await measureIdleTyping();
+              report.idleTyping = idle;
+              save();
+              expect(idle.failure).toBeUndefined();
+              expect(idle.input?.length).toBe(60);
+              const sortedInput = [...idle.input!].sort((a, b) => a - b);
+              report.summary = {
+                cachedOpenP95Ms: p95,
+                idleTypingP95Ms:
+                  sortedInput[Math.ceil(sortedInput.length * 0.95) - 1],
+              };
+              report.scope =
+                "Cached file opens and idle typing. Idle typing measures the same 60 foreground text insertions and two animation callbacks without terminal or search activity.";
+            }
             save();
             expect(p95).toBeLessThanOrEqual(150);
             return;

@@ -200,11 +200,44 @@ describe("native search, multicursor and IntelliJ-style autosave", () => {
       '.find-widget.visible [aria-label^="Use Regular Expression"]',
     ).click();
     await $(".find-widget.visible .matchesCount").waitForDisplayed();
-    await $('[aria-label="Select all matches as cursors"]').click();
+    const selectAll = $('[aria-label="Select all occurrences"]');
+    await expect(selectAll).toBeDisplayed();
+    await expect(selectAll).toHaveText("Select all");
+    // The label must fit beside Find and be clickable, rather than merely
+    // existing outside the widget's clipped bounds.
+    expect(
+      await browser.execute(() => {
+        const button = document.querySelector<HTMLElement>(
+          '[aria-label="Select all occurrences"]',
+        )!;
+        const box = button.getBoundingClientRect();
+        const label = button
+          .querySelector(".workspace-select-matches-label")!
+          .getBoundingClientRect();
+        const close = button
+          .closest(".find-widget")!
+          .querySelector(".codicon-widget-close")!
+          .getBoundingClientRect();
+        return (
+          label.left >= box.left &&
+          label.right <= box.right &&
+          box.right <= close.left &&
+          [box.left + 2, box.x + box.width / 2, box.right - 2].every((x) =>
+            button.contains(
+              document.elementFromPoint(x, box.y + box.height / 2),
+            ),
+          )
+        );
+      }),
+    ).toBe(true);
+    await browser.saveScreenshot(
+      "artifacts/evidence/desktop/editor-select-all-occurrences.png",
+    );
+    await selectAll.click();
     await browser.waitUntil(() =>
       browser.execute(() => {
         const button = document.querySelector<HTMLButtonElement>(
-          '[aria-label="Select all matches as cursors"]',
+          '[aria-label="Select all occurrences"]',
         )!;
         return button.disabled && button.tabIndex === -1;
       }),
@@ -264,6 +297,53 @@ describe("native search, multicursor and IntelliJ-style autosave", () => {
     await browser.saveScreenshot(
       "artifacts/evidence/desktop/editor-multicursor.png",
     );
+  });
+  it("keeps Select all available across file switches and honors case and whole-word search", async () => {
+    await openFile("multi-options.txt");
+    const path = join(process.env.AW_DESKTOP_PROJECT!, "multi-options.txt");
+    const original = "item ITEM itemized\nitem item\n";
+    const option = async (label: string, checked: boolean) => {
+      const toggle = $(`.find-widget.visible [aria-label^="${label}"]`);
+      if ((await toggle.getAttribute("aria-checked")) !== String(checked))
+        await toggle.click();
+    };
+    for (const [matchCase, wholeWord, count, edited] of [
+      [true, true, 3, "picked ITEM itemized\npicked picked\n"],
+      [false, true, 4, "picked picked itemized\npicked picked\n"],
+      [false, false, 5, "picked picked pickedized\npicked picked\n"],
+    ] as const) {
+      // Move away and back to exercise the editor view's reuse, including an
+      // already-created Find widget and its custom button.
+      await openFile("hello.ts");
+      await openFile("multi-options.txt");
+      await openFind();
+      await $(".find-widget.visible .monaco-findInput textarea").setValue(
+        "item",
+      );
+      await option("Use Regular Expression", false);
+      await option("Match Case", matchCase);
+      await option("Match Whole Word", wholeWord);
+      await browser.waitUntil(async () =>
+        (await $(".find-widget.visible .matchesCount").getText()).endsWith(
+          `of ${count}`,
+        ),
+      );
+      const button = $(
+        '.find-widget.visible [aria-label="Select all occurrences"]',
+      );
+      await expect(button).toBeDisplayed();
+      await expect(button).toHaveText("Select all");
+      await expect(button).toBeEnabled();
+      await button.click();
+      await browser.waitUntil(async () =>
+        (await $(".status-bar").getText()).includes(`${count} carets`),
+      );
+      await paste("picked");
+      await browser.waitUntil(() => readFileSync(path, "utf8") === edited);
+      await key(input, "z", "KeyZ", 90, platform);
+      await browser.waitUntil(() => readFileSync(path, "utf8") === original);
+      await key(input, "Escape", "Escape", 27);
+    }
   });
   it("keeps document and side-by-side/inline diff search hints visible and stable", async () => {
     await expectOpaqueContextMenu();

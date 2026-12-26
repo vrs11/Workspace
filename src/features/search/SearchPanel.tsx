@@ -8,6 +8,8 @@ import { loadDocument, models, reconcileDocuments } from "../editor/models";
 import { ask } from "../../shared/components/Dialog";
 import { setQuickOpenPreference, useQuickOpenPreferences } from "./preferences";
 import { installQuickOpenKeyboard } from "./keyboard";
+import { FolderSearch } from "lucide-react";
+import { mac } from "../../shared/keymap";
 let sequence = 1;
 const nextGeneration = () => ++sequence;
 export default function SearchPanel({
@@ -111,7 +113,9 @@ export default function SearchPanel({
           streaming.current = false;
           setResults(r.matches);
           if (r.truncated)
-            notice("Results capped by time/size limit. Narrow your search.");
+            notice(
+              "Some paths could not be searched or the result limit was reached.",
+            );
         }
       } catch (error) {
         if (generation.current === id) setError(errorText(error));
@@ -164,8 +168,26 @@ export default function SearchPanel({
       }
       onOpened?.();
     });
-  const keyboard = useRef({ results, activeResult, openResult, onClose });
-  keyboard.current = { results, activeResult, openResult, onClose };
+  const revealResult = (result: SearchMatch) => {
+    if (!scope || useApp.getState().project?.id !== scope) return;
+    opening.current++;
+    useApp.getState().set({ explorerReveal: { scope, entry: result.entry } });
+    onOpened?.();
+  };
+  const keyboard = useRef({
+    results,
+    activeResult,
+    openResult,
+    revealResult,
+    onClose,
+  });
+  keyboard.current = {
+    results,
+    activeResult,
+    openResult,
+    revealResult,
+    onClose,
+  };
   useEffect(() => {
     if (!names || !panel.current) return;
     return installQuickOpenKeyboard(panel.current, () => ({
@@ -185,6 +207,11 @@ export default function SearchPanel({
         const current = keyboard.current;
         const selected = current.results[current.activeResult];
         if (selected) current.openResult(selected);
+      },
+      reveal: () => {
+        const current = keyboard.current;
+        const selected = current.results[current.activeResult];
+        if (selected) current.revealResult(selected);
       },
       close: keyboard.current.onClose,
     }));
@@ -207,6 +234,10 @@ export default function SearchPanel({
           {names ? "File name" : "Find in project"}
           <input
             autoFocus={names}
+            autoCapitalize="off"
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
             onFocus={
               names ? (event) => event.currentTarget.select() : undefined
             }
@@ -451,6 +482,27 @@ export default function SearchPanel({
         }
         onSelect={openResult}
       />
+      {names && (
+        <div className="quick-open-actions">
+          <span className="muted">
+            <kbd>Enter</kbd> Open in editor
+          </span>
+          <button
+            type="button"
+            data-quick-open-reveal
+            disabled={!results[activeResult]}
+            title="Select the highlighted file in Explorer"
+            onClick={() => {
+              const selected = results[activeResult];
+              if (selected) revealResult(selected);
+            }}
+          >
+            <FolderSearch size={14} />
+            Show in Explorer
+            <kbd>{mac() ? "⌘Enter" : "Ctrl+Enter"}</kbd>
+          </button>
+        </div>
+      )}
     </section>
   );
 }

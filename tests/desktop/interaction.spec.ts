@@ -8,7 +8,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { resolve, join } from "node:path";
 import type * as Monaco from "monaco-editor";
 import { explorerAction } from "./terminalActions";
@@ -62,16 +62,21 @@ async function doubleShift() {
     ]);
   execFileSync(helper, [processLine[1]]);
 }
-async function pickerKey(name: "ArrowDown" | "ArrowUp" | "Enter" | "Escape") {
-  if (process.platform !== "darwin") return key(name);
-  const helper = resolve("artifacts/desktop-test/picker-keys-macos");
-  const source = resolve("tests/native/picker-keys-macos.swift");
+function nativeHelper(name: string) {
+  const helper = resolve(`artifacts/desktop-test/${name}-macos`);
+  const source = resolve(`tests/native/${name}-macos.swift`);
   if (
     !existsSync(helper) ||
     statSync(helper).mtimeMs < statSync(source).mtimeMs
   )
     execFileSync("/usr/bin/swiftc", [source, "-o", helper]);
-  execFileSync(helper, [ownedFixturePid(), name]);
+  return helper;
+}
+async function pickerKey(
+  name: "ArrowDown" | "ArrowUp" | "Enter" | "Escape" | "Cmd+A" | "Cmd+C",
+) {
+  if (process.platform !== "darwin") return key(name);
+  execFileSync(nativeHelper("picker-keys"), [ownedFixturePid(), name]);
 }
 describe("quick file navigation and keyboard dialog choices", () => {
   it("opens selected editor text with Double Shift, picks files with arrows/Enter and navigates modal choices", async () => {
@@ -945,5 +950,334 @@ describe("quick file navigation and keyboard dialog choices", () => {
         2,
       ),
     );
+  });
+});
+
+describe("terminal text input", () => {
+  it("sends terminal text and composition edits to the PTY without replaying previous keys", async function () {
+    if (process.platform === "win32") this.skip();
+    if (await $(".recent-projects button").isDisplayed()) {
+      await $(".recent-projects button").click();
+      await $(".trust-banner button").waitForDisplayed();
+      await $(".trust-banner button").click();
+      await $('[role="dialog"] button.primary').click();
+    }
+    const newTerminal = $('button[aria-label="New terminal"]');
+    if (!(await newTerminal.isDisplayed()))
+      await $('[aria-label="Terminal"]').click();
+    await newTerminal.click();
+    await $(".terminal-view.active-pane .xterm-helper-textarea").waitForExist();
+
+    const output = join(process.env.AW_DESKTOP_DATA!, "terminal-key-input.bin");
+    const fixture = resolve("tests/fixtures/terminal-drop-reader.mjs");
+    const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+    const command = `exec ${quote(process.execPath)} ${quote(fixture)} ${quote(output)}\r`;
+    await browser.execute((command) => {
+      const input = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-view.active-pane .xterm-helper-textarea",
+      )!;
+      input.focus();
+      const clipboard = new DataTransfer();
+      clipboard.setData("text/plain", command);
+      input.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: clipboard,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }, command);
+    await browser.waitUntil(() => existsSync(output + ".ready"));
+
+    await browser.execute(() => {
+      const input = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-view.active-pane .xterm-helper-textarea",
+      )!;
+      const key = (
+        type: string,
+        key: string,
+        keyCode: number,
+        charCode = 0,
+      ) => {
+        const event = new KeyboardEvent(type, {
+          key,
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperties(event, {
+          keyCode: { value: keyCode },
+          charCode: { value: charCode },
+          which: { value: charCode || keyCode },
+        });
+        return input.dispatchEvent(event);
+      };
+      for (const char of "HELLO WORLD") {
+        const code = char.charCodeAt(0);
+        if (key("keydown", char, code) && key("keypress", char, code, code))
+          input.value += char; // Synthetic keypresses need the browser's default edit simulated.
+        key("keyup", char, code);
+      }
+      // The platform may stage a new base letter before replacing it with an accent.
+      input.value += "e";
+      key("keydown", "Process", 229);
+      input.value = input.value.slice(0, -1) + "é";
+      key("keyup", "Process", 229);
+    });
+    await browser.waitUntil(() => readFileSync(output, "utf8").includes("é"));
+    expect(readFileSync(output, "utf8")).toBe("HELLO WORLDé");
+    await browser.execute(async () => {
+      const input = document.querySelector<HTMLTextAreaElement>(
+        ".terminal-view.active-pane .xterm-helper-textarea",
+      )!;
+      const compose = (type: string, data: string) =>
+        input.dispatchEvent(
+          new CompositionEvent(type, { data, bubbles: true }),
+        );
+      compose("compositionstart", "");
+      compose("compositionupdate", "日本");
+      input.value = "日本";
+      const inputBeforeCommit = input.value;
+      input.dispatchEvent(
+        new KeyboardEvent("keyup", { key: "Process", isComposing: true }),
+      );
+      if (input.value !== inputBeforeCommit)
+        throw new Error("The uncommitted composition was cleared");
+      compose("compositionend", "日本");
+      await new Promise((done) => setTimeout(done, 20));
+      if (input.value !== "")
+        throw new Error("The committed composition remained in the textarea");
+    });
+    await browser.waitUntil(() =>
+      readFileSync(output, "utf8").endsWith("日本"),
+    );
+    expect(readFileSync(output, "utf8")).toBe("HELLO WORLDé日本");
+  });
+});
+
+describe("focused editing actions", () => {
+  it("scopes editing shortcuts and context menus to the focused text", async function () {
+    if (process.platform !== "darwin") this.skip();
+    const native =
+      execFileSync(nativeHelper("picker-keys"), ["--available"], {
+        encoding: "utf8",
+      }).trim() === "true";
+    const command = async (letter: "a" | "c") => {
+      if (native) await pickerKey(letter === "a" ? "Cmd+A" : "Cmd+C");
+      else
+        await key(letter, letter === "a" ? "KeyA" : "KeyC", { metaKey: true });
+    };
+    const clipboard = spawn(
+      nativeHelper("file-clipboard"),
+      ["serve", process.env.AW_DESKTOP_PROJECT!],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let replies = "";
+    clipboard.stdout.on("data", (value) => {
+      replies += value;
+    });
+    const clip = async (action: object) => {
+      const before = replies.split("\n").length;
+      clipboard.stdin.write(JSON.stringify(action) + "\n");
+      await browser.waitUntil(() => replies.split("\n").length > before, {
+        timeout: 5000,
+      });
+      return JSON.parse(replies.trim().split("\n").at(-1)!);
+    };
+    try {
+      await browser.waitUntil(() => replies.includes('"ready":true'), {
+        timeout: 5000,
+      });
+      if (await $(".recent-projects button").isDisplayed()) {
+        await $(".recent-projects button").click();
+        await $(".trust-banner button").waitForDisplayed();
+        await $(".trust-banner button").click();
+        await $('[role="dialog"] button.primary').click();
+      }
+      await $('.tree-label[title="hello.ts"]').waitForExist();
+      await browser.execute(() => {
+        document
+          .querySelector('.tree-label[title="hello.ts"]')!
+          .closest('[role="treeitem"]')!
+          .dispatchEvent(
+            new MouseEvent("dblclick", { bubbles: true, detail: 2 }),
+          );
+      });
+      await $(".main-editor textarea.inputarea").waitForExist();
+      const expected = await browser.execute(async (path) => {
+        const { monaco } = await import(path);
+        (window as unknown as Probe).interactionMonaco = monaco;
+        const editor = monaco.editor
+          .getEditors()
+          .find((editor: Monaco.editor.ICodeEditor) => editor.getModel())!;
+        editor.setPosition({ lineNumber: 1, column: 1 });
+        editor.focus();
+        return editor.getModel().getValue();
+      }, editorModulePath());
+      const selectedText = () =>
+        browser.execute(() => {
+          const editor = (window as unknown as Probe).interactionMonaco.editor
+            .getEditors()
+            .find((editor) => editor.getModel())!;
+          return editor.getModel()!.getValueInRange(editor.getSelection()!);
+        });
+      await command("a");
+      await browser.waitUntil(async () => (await selectedText()) === expected);
+      expect(["", expected]).toContain(
+        await browser.execute(() => String(window.getSelection())),
+      );
+      await command("c");
+      await browser.waitUntil(
+        async () =>
+          (await clip({ action: "verify-text", text: expected })).matches,
+      );
+      const word = await browser.execute(() => {
+        const editor = (window as unknown as Probe).interactionMonaco.editor
+          .getEditors()
+          .find((editor) => editor.getModel())!;
+        const selection = {
+          startLineNumber: 1,
+          startColumn: 1,
+          endLineNumber: 1,
+          endColumn: 7,
+        };
+        editor.setSelection(selection);
+        return editor.getModel()!.getValueInRange(selection);
+      });
+      const context = (selector: string) =>
+        browser.execute((selector) => {
+          const node = document.querySelector<HTMLElement>(selector)!;
+          const rect = node.getBoundingClientRect();
+          const x = rect.left + 12,
+            y = rect.top + 8;
+          document.elementFromPoint(x, y)!.dispatchEvent(
+            new MouseEvent("contextmenu", {
+              bubbles: true,
+              cancelable: true,
+              button: 2,
+              clientX: x,
+              clientY: y,
+            }),
+          );
+        }, selector);
+      await context(".main-editor .view-line");
+      const editorMenu = $(".context-view.monaco-menu-container");
+      await editorMenu.waitForDisplayed();
+      expect(await selectedText()).toBe(word);
+      await browser.execute(async () => {
+        // Monaco waits 100 ms before attaching the menu's mouseup handler.
+        await new Promise((resolve) => setTimeout(resolve, 125));
+        const copy = [
+          ...document.querySelectorAll(
+            ".context-view.monaco-menu-container .action-label",
+          ),
+        ].find((item) => item.textContent === "Copy")!;
+        copy.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      });
+      await editorMenu.waitForDisplayed({ reverse: true });
+      await browser.waitUntil(
+        async () => (await clip({ action: "verify-text", text: word })).matches,
+        { timeoutMsg: "The editor menu did not copy the selected word" },
+      );
+
+      const newTerminal = $('button[aria-label="New terminal"]');
+      if (!(await newTerminal.isDisplayed()))
+        await $('[aria-label="Terminal"]').click();
+      await newTerminal.click();
+      await $(
+        ".terminal-view.active-pane .xterm-helper-textarea",
+      ).waitForExist();
+      await browser.execute(() => {
+        const input = document.querySelector<HTMLTextAreaElement>(
+          ".terminal-view.active-pane .xterm-helper-textarea",
+        )!;
+        input.focus();
+        const data = new DataTransfer();
+        data.setData(
+          "text/plain",
+          "printf '\\nWORKSPACE_EDIT_TERMINAL_FIXTURE\\n'\n",
+        );
+        input.dispatchEvent(
+          new ClipboardEvent("paste", {
+            clipboardData: data,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      await command("a");
+      expect(await browser.execute(() => String(window.getSelection()))).toBe(
+        "",
+      );
+      await context(".terminal-view.active-pane .xterm-screen");
+      const terminalMenu = $(
+        '[role="menu"][aria-label="Terminal text actions"]',
+      );
+      await terminalMenu.waitForDisplayed();
+      const copy = terminalMenu.$("div=Copy");
+      expect(await copy.getAttribute("data-disabled")).toBeNull();
+      await copy.click();
+      await browser.waitUntil(
+        async () =>
+          (
+            await clip({
+              action: "verify-text",
+              text: "WORKSPACE_EDIT_TERMINAL_FIXTURE",
+              contains: true,
+            })
+          ).matches,
+      );
+      await terminalMenu.waitForDisplayed({ reverse: true });
+      await browser.execute(async () => {
+        const api = (
+          window as unknown as {
+            __TAURI__: {
+              event: { emit(name: string, value: string): Promise<void> };
+            };
+          }
+        ).__TAURI__;
+        const editor = (window as unknown as Probe).interactionMonaco.editor
+          .getEditors()
+          .find((editor) => editor.getModel())!;
+        editor.focus();
+        await api.event.emit("workspace-edit-command", "copy");
+      });
+      await browser.waitUntil(
+        async () => (await clip({ action: "verify-text", text: word })).matches,
+      );
+      await browser.execute(() =>
+        document
+          .querySelector<HTMLElement>(
+            ".terminal-view.active-pane .xterm-helper-textarea",
+          )!
+          .focus(),
+      );
+      await command("c");
+      await browser.waitUntil(
+        async () =>
+          (
+            await clip({
+              action: "verify-text",
+              text: "WORKSPACE_EDIT_TERMINAL_FIXTURE",
+              contains: true,
+            })
+          ).matches,
+      );
+      writeFileSync(
+        "artifacts/evidence/desktop/native-edit-shortcuts.json",
+        JSON.stringify(
+          {
+            nativeKeys: native,
+            clipboard: "system pasteboard",
+            menus: ["editor", "terminal"],
+          },
+          null,
+          2,
+        ),
+      );
+    } finally {
+      if (clipboard.exitCode === null && replies.includes('"ready":true'))
+        await clip({ action: "restore" });
+      clipboard.stdin.end();
+    }
   });
 });

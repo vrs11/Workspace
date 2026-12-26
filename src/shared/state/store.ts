@@ -40,6 +40,7 @@ interface State {
   bottom: "changes" | "history" | "terminal" | "search" | "output";
   toolRequest: number;
   explorerExpanded: string[];
+  explorerReveal: { scope: string; entry: string } | null;
   gitHistory: boolean;
   navigate: { entry: string; line: number } | null;
   notice: string;
@@ -59,6 +60,7 @@ export const useApp = create<State>((set) => ({
   bottom: "changes",
   toolRequest: 0,
   explorerExpanded: [],
+  explorerReveal: null,
   gitHistory: false,
   navigate: null,
   notice: "",

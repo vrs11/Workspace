@@ -267,6 +267,13 @@ pub struct GitDecoration {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct GitRepository {
+    pub entry: String,
+    pub root: String,
+    pub path: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct GitStatus {
     pub root: String,
     pub branch: String,
@@ -334,6 +341,7 @@ pub enum StreamEvent {
     Changed {
         scope: String,
         degraded: bool,
+        repositories_changed: bool,
     },
     SearchBatch {
         scope: String,
@@ -566,6 +574,9 @@ pub enum Request {
     GitStatus {
         scope: String,
         repository: Option<String>,
+    },
+    GitRepositories {
+        scope: String,
     },
     GitDecorations {
         scope: String,
@@ -801,6 +812,10 @@ pub enum Response {
     GitStatus {
         status: GitStatus,
     },
+    GitRepositories {
+        repositories: Vec<GitRepository>,
+        truncated: bool,
+    },
     GitDecorations {
         decorations: Vec<GitDecoration>,
     },
@@ -883,6 +898,7 @@ pub fn export_types() -> String {
         GitFileStatus::decl(),
         GitDecoration::decl(),
         GitStatus::decl(),
+        GitRepository::decl(),
         BlameCommit::decl(),
         BlameLine::decl(),
         GitBlame::decl(),

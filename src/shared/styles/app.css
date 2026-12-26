@@ -24,7 +24,6 @@
   --git-renamed: #bdadff;
   --git-deleted: #f28b82;
   --git-conflict: #ff8b88;
-  --git-ignored: #8b959b;
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -45,7 +44,6 @@
   --git-renamed: #7044a4;
   --git-deleted: #af3127;
   --git-conflict: #af3127;
-  --git-ignored: #68747d;
 }
 * {
   box-sizing: border-box;
@@ -836,6 +834,9 @@ html[data-workspace-resize="horizontal"] *:hover {
 .list-row[aria-selected="true"] {
   background: var(--selected);
 }
+.explorer .list-row:hover:not([aria-selected="true"]) {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
 .virtual-list:focus .focused-row {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
@@ -951,12 +952,28 @@ body
 .monaco-editor .editor-widget.find-widget {
   transition: none;
 }
-.monaco-editor .find-widget .workspace-select-matches {
-  padding: 0;
+/* Find's styles load lazily. Keep this more specific than Monaco's .button
+   rule so the label keeps its width instead of spilling over Close. */
+.monaco-editor .find-widget .button.workspace-select-matches {
+  padding: 0 5px;
   border: 0;
-  width: 22px;
+  width: auto;
+  min-width: 22px;
   height: 22px;
   flex-shrink: 0;
+  gap: 4px;
+  font-size: 12px;
+}
+.monaco-editor
+  .find-widget.reduced-find-widget
+  .button.workspace-select-matches {
+  padding: 0;
+  width: 22px;
+}
+.monaco-editor
+  .find-widget.reduced-find-widget
+  .workspace-select-matches-label {
+  display: none;
 }
 .search-error {
   margin: 5px 8px;
@@ -1171,11 +1188,11 @@ body
   position: fixed;
   inset: 0;
   background: #0008;
-  z-index: 100;
+  z-index: 200;
 }
 .dialog-content {
   position: fixed;
-  z-index: 101;
+  z-index: 201;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
@@ -1248,6 +1265,14 @@ body
 .quick-files .list-row > span {
   flex: 1;
   max-width: 100%;
+}
+.quick-open-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
 }
 .command-option {
   display: flex;
@@ -1574,6 +1599,22 @@ body
   color: var(--text);
   border-bottom-color: var(--accent);
 }
+.git-repository-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+.git-repository-picker select {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
 .git-toolbar {
   display: flex;
   align-items: center;
@@ -1741,6 +1782,7 @@ body
   justify-content: flex-start;
 }
 .explorer-context-anchor,
+.terminal-context-anchor,
 .tab-context-anchor {
   position: fixed;
   width: 1px;
@@ -1786,8 +1828,8 @@ body
   --tree-git-color: var(--git-conflict);
   font-weight: 600;
 }
-.tree-label[data-git-status="ignored"] {
-  --tree-git-color: var(--git-ignored);
+.tree-label[data-git-status="ignored"] > .tree-git-status {
+  color: var(--muted);
 }
 .tree-label[data-git-status] > svg {
   color: inherit;
