@@ -90,7 +90,13 @@ pub fn ensure(w: &mut Workspace, storage: &Storage) -> Result<()> {
         Err(e)
             if matches!(
                 e.code.as_str(),
-                "permissionDenied" | "readOnly" | "io" | "unsafePath" | "unsupported"
+                "permissionDenied"
+                    | "readOnly"
+                    | "io"
+                    | "notDirectory"
+                    | "isDirectory"
+                    | "unsafePath"
+                    | "unsupported"
             ) =>
         {
             (None, Some(warning(&e)))

@@ -18,11 +18,6 @@ struct Offer {
     created: Instant,
 }
 impl FileTransfers {
-    pub(crate) fn clear_offers(&self) {
-        if let Ok(mut offers) = self.offers.lock() {
-            offers.clear();
-        }
-    }
     pub fn offer(&self, paths: Vec<PathBuf>) -> Option<String> {
         if paths.is_empty() || paths.len() > 100 {
             return None;

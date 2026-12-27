@@ -42,7 +42,14 @@ impl AppError {
             "readOnly" => format!(
                 "Couldn’t {action} “{name}”: this location is read-only. Choose a writable folder."
             ),
+            "notDirectory" => format!(
+                "Couldn’t {action} “{name}”: this action expected a folder, but the path is a file."
+            ),
+            "isDirectory" => format!(
+                "Couldn’t {action} “{name}”: this action expected a file, but the path is a folder."
+            ),
             "io" => format!("Couldn’t {action} “{name}”. Check the folder and try again."),
+            _ if action == "open" => format!("Couldn’t open “{name}”: {}", self.message),
             _ => self.message,
         };
         self
@@ -63,6 +70,14 @@ impl From<std::io::Error> for AppError {
             std::io::ErrorKind::NotFound => (
                 "notFound",
                 "The requested item could not be found. Refresh the project or check the configured program path.",
+            ),
+            std::io::ErrorKind::NotADirectory => (
+                "notDirectory",
+                "This action needs a folder, but the selected path is a file.",
+            ),
+            std::io::ErrorKind::IsADirectory => (
+                "isDirectory",
+                "This action needs a file, but the selected path is a folder.",
             ),
             std::io::ErrorKind::PermissionDenied => (
                 "permissionDenied",
@@ -110,6 +125,16 @@ impl From<serde_json::Error> for AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_and_folder_type_errors_are_specific_and_keep_the_filename() {
+        let error: AppError = std::io::Error::from(std::io::ErrorKind::NotADirectory).into();
+        assert_eq!(error.code, "notDirectory");
+        let error = error.file_context("open", std::path::Path::new("video.mp4"));
+        assert!(error.message.contains("video.mp4"));
+        assert!(error.message.contains("folder"));
+        let error: AppError = std::io::Error::from(std::io::ErrorKind::IsADirectory).into();
+        assert_eq!(error.code, "isDirectory");
+    }
     #[test]
     fn file_errors_explain_the_conflict_without_losing_the_reference() {
         let error: AppError = std::io::Error::from(std::io::ErrorKind::AlreadyExists).into();

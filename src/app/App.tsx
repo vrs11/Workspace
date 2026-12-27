@@ -3,6 +3,7 @@ import workspaceIcon from "../assets/workspace-icon.png";
 import workspaceIcon1x from "../assets/workspace-icon@1x.png";
 import workspaceIcon3x from "../assets/workspace-icon@3x.png";
 import { installViewResources } from "../features/workspace/viewResources";
+import { installNativeFileOpen } from "../features/workspace/nativeFileOpen";
 import { chooseCurrentWindow } from "../features/workspace/projectWindow";
 import { applyWorkspaceTheme } from "../shared/theme";
 import StatusBar, { WorkspaceStatus } from "./StatusBar";
@@ -133,6 +134,8 @@ export default function App() {
   const [dock, setDock] = useState<DockLayout>(defaultDock);
   const [explorerSearch, setExplorerSearch] = useState(false);
   const [uiReady, setUiReady] = useState(false);
+  const [bootstrapped, setBootstrapped] = useState(false);
+  const nativeFileDrain = useRef<(() => void) | null>(null);
   const [uiError, setUiError] = useState("");
   const showPanel = useCallback(
     (panel: DockPanel) => setDock((old) => revealPanel(old, panel)),
@@ -404,6 +407,7 @@ export default function App() {
         if (r.startup_issue) return;
         if (r.project) await openProject(r.project.root, true);
       } finally {
+        setBootstrapped(true);
         // Record usability after React commits and the first paint opportunity.
         // This is an aggregate diagnostic, with no test driver or data override.
         let reported = false;
@@ -469,6 +473,37 @@ export default function App() {
       unlisten?.();
     };
   }, [settingsReady, startupIssue, openProject]);
+  useEffect(() => {
+    if (!bootstrapped || startupIssue) return;
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void installNativeFileOpen(
+      (root) => openProject(root, true),
+      () => !restoring.current,
+    )
+      .then((service) => {
+        if (disposed) {
+          service.dispose();
+          return;
+        }
+        nativeFileDrain.current = service.check;
+        cleanup = () => {
+          nativeFileDrain.current = null;
+          service.dispose();
+        };
+        service.check();
+      })
+      .catch((error) =>
+        notice(`Could not receive file-open requests: ${errorText(error)}`),
+      );
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [bootstrapped, startupIssue, openProject]);
+  useEffect(() => {
+    if (uiReady) nativeFileDrain.current?.();
+  }, [uiReady, state.project?.id]);
   useLayoutEffect(() => {
     applyWorkspaceTheme(state.settings?.theme);
   }, [state.settings?.theme]);

@@ -1,6 +1,7 @@
 // Disposable OS drag source/target and synthetic mouse driver. Never ships in Workspace.
 import AppKit
 import ApplicationServices
+import Dispatch
 
 func output(_ value: [String: Any]) {
     let data = try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
@@ -66,10 +67,19 @@ application.setActivationPolicy(.regular)
 let screen = NSScreen.screens[0].frame
 let window = NSWindow(contentRect: NSRect(x: screen.maxX - 310, y: screen.maxY - 290, width: 290, height: 170), styleMask: [.titled, .closable], backing: .buffered, defer: false)
 window.title = "Workspace File Transfer Fixture"
+window.level = .floating
+window.collectionBehavior = [.moveToActiveSpace]
 window.contentView = TransferView(frame: NSRect(x: 0, y: 0, width: 290, height: 170))
 window.makeKeyAndOrderFront(nil)
 application.activate(ignoringOtherApps: true)
 let content = window.contentView!.convert(NSPoint(x: 140, y: 115), to: nil)
 let point = window.convertPoint(toScreen: content)
-output(["ready": true, "sourceX": point.x, "sourceY": NSScreen.screens[0].frame.maxY - point.y, "targetX": point.x, "targetY": NSScreen.screens[0].frame.maxY - point.y + 75])
+// Announce readiness after AppKit has entered its event loop and completed
+// activation. A pre-run announcement can race the first synthetic mouse down.
+DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+    window.makeKeyAndOrderFront(nil)
+    window.orderFrontRegardless()
+    NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+    output(["ready": true, "sourceX": point.x, "sourceY": NSScreen.screens[0].frame.maxY - point.y, "targetX": point.x, "targetY": NSScreen.screens[0].frame.maxY - point.y + 75, "visible": window.isVisible])
+}
 application.run()

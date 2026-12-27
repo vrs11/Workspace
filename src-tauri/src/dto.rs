@@ -355,6 +355,12 @@ pub enum StreamEvent {
     },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+pub struct NativeFileOpen {
+    pub scope: String,
+    pub offer: String,
+}
+
 #[derive(Debug, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Request {
@@ -368,6 +374,7 @@ pub enum Request {
     CancelClose,
     QuitApplication,
     TakeOpenRequest,
+    TakeFileOpenRequest,
     RepairSettings {
         restore_backup: bool,
     },
@@ -768,6 +775,10 @@ pub enum Request {
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Response {
+    FileOpenRequest {
+        request: Option<NativeFileOpen>,
+        message: Option<String>,
+    },
     ClipboardFiles {
         available: bool,
     },
@@ -914,6 +925,7 @@ pub fn export_types() -> String {
         NamedItem::decl(),
         SearchMatch::decl(),
         StreamEvent::decl(),
+        NativeFileOpen::decl(),
         Request::decl(),
         Response::decl(),
         crate::error::AppError::decl(),

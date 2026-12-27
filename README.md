@@ -192,6 +192,17 @@ editor, diff, terminal and Git status colors. Primary/secondary text, base synta
 colors and terminal ANSI colors have automated contrast checks; input boundaries
 and focus rings are checked separately. Switch themes in Settings.
 
+On macOS, **Open with Workspace** and `open -a /Applications/Workspace.app file1 file2 file3`
+open all requested files as tabs. Files belonging to an open project go to that
+project's window, including when a different window is focused. Repeated requests
+reuse existing tabs. If no project owns the files, an empty welcome window (or a
+new window) opens their containing folder as an untrusted workspace. Explicitly
+selected external files retain the same file-only authority as dropped files.
+Folder requests keep the normal folder-opening workflow. The native executable
+also accepts multiple file paths, with `--` for literal names starting with a dash.
+`pnpm test:desktop:native-open` exercises real LaunchServices events on macOS using
+an isolated test application and data directory.
+
 In Explorer, single-click to select a file and double-click to open it. Enter
 opens the focused file. Selection and dragging leave closed files closed.
 Escape cancels a pending or active file drag, clears the drop highlight and

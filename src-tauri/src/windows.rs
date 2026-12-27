@@ -126,6 +126,37 @@ impl Windows {
         sessions.insert(label.into(), state.clone());
         Ok(state)
     }
+    pub(crate) fn file_owner(&self, path: &Path) -> Result<Option<(String, String)>> {
+        let normalized = path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .and_then(|parent| path.file_name().map(|leaf| parent.join(leaf)))
+            .unwrap_or_else(|| path.to_path_buf());
+        let path = normalized.as_path();
+        let mut best = None;
+        for (label, state) in self.all()? {
+            if state.closing.load(Ordering::SeqCst) {
+                continue;
+            }
+            let context = state
+                .terminal_context
+                .read()
+                .map_err(|_| AppError::new("internal", "Workspace unavailable"))?;
+            if let Some(project) = &context.0 {
+                let root = Path::new(&project.root);
+                if path.starts_with(root) {
+                    let depth = root.components().count();
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, _, previous)| depth > *previous)
+                    {
+                        best = Some((label, project.id.clone(), depth));
+                    }
+                }
+            }
+        }
+        Ok(best.map(|(label, scope, _)| (label, scope)))
+    }
     pub fn count(&self) -> usize {
         self.sessions.lock().map(|s| s.len()).unwrap_or(usize::MAX)
     }
@@ -582,12 +613,45 @@ mod tests {
         document
     }
     #[test]
+    fn file_requests_choose_the_deepest_owning_project_and_do_not_confuse_prefixes() {
+        let t = tempfile::tempdir().unwrap();
+        let (root, other) = roots(t.path());
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let windows = Windows::new(t.path().join("data")).unwrap();
+        let a = windows.register("main").unwrap();
+        let b = windows.register(CHILD).unwrap();
+        let pa = open(&a, &root);
+        let pb = open(&b, &nested);
+        assert_eq!(
+            windows.file_owner(&root.join("one.mp4")).unwrap(),
+            Some(("main".into(), pa.id))
+        );
+        assert_eq!(
+            windows.file_owner(&nested.join("two.mp4")).unwrap(),
+            Some((CHILD.into(), pb.id))
+        );
+        assert!(
+            windows
+                .file_owner(&other.join("report.md"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            windows
+                .file_owner(&root.with_file_name("ab").join("file.md"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[test]
     fn canceling_a_queued_drag_never_waits_for_the_host_or_affects_another_scope() {
         let t = tempfile::tempdir().unwrap();
         let (root, _) = roots(t.path());
         let windows = Windows::new(t.path().join("data")).unwrap();
         let state = windows.register("main").unwrap();
         let project = open(&state, &root);
+        let retained_offer = state.files.offer(vec![root.join("file.txt")]).unwrap();
         let locked = state.host.lock().unwrap();
         let worker_state = state.clone();
         let scope = project.id.clone();
@@ -601,6 +665,10 @@ mod tests {
         let canceled = rx.recv_timeout(std::time::Duration::from_secs(2));
         drop(locked);
         worker.join().unwrap();
+        assert!(
+            state.files.peek(&retained_offer).is_ok(),
+            "Canceling a drag revoked an unrelated OS file-open offer"
+        );
         assert_eq!(
             canceled.unwrap(),
             true,

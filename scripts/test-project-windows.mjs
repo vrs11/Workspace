@@ -900,6 +900,16 @@ async function verifyWindowEvents(second) {
       join(fixture.directory, "native-drag-fixture.stderr"),
       errors,
     );
+    receipt.nativeDragTrace = output
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return line;
+        }
+      });
     helper.kill("SIGTERM");
   }
 }

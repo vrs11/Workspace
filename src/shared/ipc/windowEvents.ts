@@ -7,6 +7,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 type WindowEvent =
   | "folder-requested"
+  | "files-requested"
   | "workspace-notice"
   | "editor-view-command"
   | "workspace-edit-command"

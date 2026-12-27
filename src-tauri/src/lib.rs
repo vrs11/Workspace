@@ -23,6 +23,7 @@ pub mod launch;
 #[cfg(target_os = "macos")]
 mod macos_lifecycle;
 pub mod media;
+mod native_open;
 mod preferences;
 pub mod process;
 pub mod project_state;
@@ -791,7 +792,8 @@ impl Host {
             } => self
                 .project(&scope, false, false)?
                 .finish_reconcile(&refresh, accept),
-            Request::CopyFiles { .. }
+            Request::TakeFileOpenRequest
+            | Request::CopyFiles { .. }
             | Request::PasteFiles { .. }
             | Request::StartFileDrag { .. }
             | Request::CancelFileDrag { .. }
@@ -1689,6 +1691,36 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
                 .await
                 .map_err(|_| AppError::new("internal", "Git blame worker failed"))?
         }
+        Request::TakeFileOpenRequest => {
+            if let Some(message) = state.launches.take_file_notice() {
+                return Ok(Response::FileOpenRequest {
+                    request: None,
+                    message: Some(message),
+                });
+            }
+            let request = state.launches.take_files();
+            if let Some(request) = &request {
+                let context = state
+                    .terminal_context
+                    .read()
+                    .map_err(|_| AppError::new("internal", "Workspace unavailable"))?;
+                if context
+                    .0
+                    .as_ref()
+                    .is_none_or(|project| project.id != request.scope)
+                {
+                    let _ = state.files.take(&request.offer);
+                    return Err(AppError::new(
+                        "scope",
+                        "The workspace changed before its requested files could open. Open the files again.",
+                    ));
+                }
+            }
+            Ok(Response::FileOpenRequest {
+                request,
+                message: None,
+            })
+        }
         Request::TakeOpenRequest => Ok(Response::Text {
             text: state.launches.take().unwrap_or_default(),
         }),
@@ -2003,17 +2035,19 @@ async fn dispatch(window: tauri::WebviewWindow, request: Request) -> Result<Resp
 pub fn run() {
     let _ = PROCESS_STARTED.set(std::time::Instant::now());
     eprintln!("AW_METRIC process_started pid={}", std::process::id());
-    let initial_folder = std::env::args_os()
+    let initial_paths = std::env::args_os()
         .map(|s| s.into_string())
         .collect::<std::result::Result<Vec<_>, _>>()
         .ok()
         .and_then(|args| {
             std::env::current_dir()
                 .ok()
-                .and_then(|cwd| launch::folder_argument(&args, &cwd))
-        });
+                .map(|cwd| launch::path_arguments(&args, &cwd))
+        })
+        .unwrap_or_default();
     let builder = tauri::Builder::default()
         .manage(windows::PendingWindows::default())
+        .manage(native_open::NativeOpens::default())
         .register_asynchronous_uri_scheme_protocol("workspace-media", media::protocol)
         .on_webview_event(file_transfer::webview_event)
         .plugin(tauri_plugin_dialog::init())
@@ -2034,7 +2068,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             macos_lifecycle::install(app.handle())?;
             windows::install_menu(app.handle())?;
-            windows::create(app.handle(), "main", initial_folder, true)?;
+            windows::create(app.handle(), "main", None, true)?;
+            native_open::launch(app.handle(), initial_paths);
             for path in app.state::<windows::PendingWindows>().take_all() {
                 windows::launch(app.handle(), path);
             }
@@ -2089,13 +2124,12 @@ pub fn run() {
         .run(|app, event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = &event {
-                for url in urls {
-                    if let Ok(path) = url.to_file_path() {
-                        if let Some(path) = path.to_str().filter(|p| p.len() <= 8192) {
-                            windows::launch(app, Some(path.into()));
-                        }
-                    }
-                }
+                native_open::launch(
+                    app,
+                    urls.iter()
+                        .filter_map(|url| url.to_file_path().ok())
+                        .collect(),
+                );
             }
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
                 let registry = app.state::<windows::Windows>();

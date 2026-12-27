@@ -14,6 +14,7 @@ beforeEach(() => {
 
 it.each([
   "folder-requested",
+  "files-requested",
   "workspace-notice",
   "editor-view-command",
   "workspace-edit-command",

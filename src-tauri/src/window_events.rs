@@ -34,6 +34,7 @@ mod tests {
             "workspace-native-file-end",
             "workspace-notice",
             "folder-requested",
+            "files-requested",
             "editor-view-command",
             "workspace-edit-command",
             "workspace-agent-command",

@@ -11,7 +11,9 @@ const slots = new Map<string, Slot>();
 const warnings = new Map<string, string | null>();
 export function persistenceWarning(scope: string, warning: string | null) {
   const previous = warnings.get(scope);
-  if (warning && previous !== warning) notice(warning);
+  const current = useApp.getState().notice;
+  if (warning && previous !== warning && (!current || current === previous))
+    notice(warning);
   else if (!warning && previous && useApp.getState().notice === previous)
     notice("");
   warnings.set(scope, warning);

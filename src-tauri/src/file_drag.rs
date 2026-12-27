@@ -258,7 +258,6 @@ pub(crate) fn cancel_state(
         ));
     }
     let started = state.files.drag.cancel(scope, gesture);
-    state.files.clear_offers();
     Ok(started)
 }
 #[cfg(target_os = "macos")]
